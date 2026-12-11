@@ -38,13 +38,13 @@ class CacheNode {
       booleanSize,
       fallbackSize
     } = memoryEstimationConstants;
-    
+
     let size = 0;
-    
+
     if (typeof key === 'string') {
       size += key.length * stringCharSize + stringOverhead;
     }
-    
+
     if (Buffer.isBuffer(value)) {
       return size + value.length + bufferOverhead;
     }
@@ -68,9 +68,6 @@ class CacheNode {
       return size + objectOverhead;
     }
     if (typeof value === 'number') {
-      if (Number.isNaN(value) || !Number.isFinite(value)) {
-        return size + numberSize;
-      }
       return size + numberSize;
     }
     if (typeof value === 'boolean') {
@@ -87,12 +84,12 @@ class CacheNode {
       maxArraySampleSize,
       fallbackRecursionSize
     } = memoryEstimationConstants;
-    
+
     if (depth > maxRecursionDepth) return fallbackRecursionSize;
-    
+
     let size = arr.length * itemOverhead;
     const sampleSize = Math.min(arr.length, maxArraySampleSize);
-    
+
     for (let i = 0; i < sampleSize; i++) {
       const item = arr[i];
       if (typeof item === 'string') {
@@ -103,7 +100,7 @@ class CacheNode {
         size += itemOverhead;
       }
     }
-    
+
     if (arr.length > maxArraySampleSize) {
       size += (arr.length - maxArraySampleSize) * itemOverhead;
     }
@@ -120,13 +117,13 @@ class CacheNode {
       averagePropSize,
       fallbackRecursionSize
     } = memoryEstimationConstants;
-    
+
     if (depth > maxRecursionDepth) return fallbackRecursionSize;
-    
+
     const keys = Object.keys(obj);
     let size = keys.length * keyOverhead;
     const sampleSize = Math.min(keys.length, maxObjectSampleSize);
-    
+
     for (let i = 0; i < sampleSize; i++) {
       const key = keys[i];
       size += key.length * stringCharSize;
@@ -141,7 +138,7 @@ class CacheNode {
         size += itemOverhead;
       }
     }
-    
+
     if (keys.length > maxObjectSampleSize) {
       size += (keys.length - maxObjectSampleSize) * averagePropSize;
     }
@@ -162,36 +159,37 @@ class CacheManager {
    * @param {number} [options.maxMemoryMB=100] Maximum memory usage in MB
    */
   constructor(options = {}) {
-    this.maxSize = options.maxSize || 1000;
-    this.ttl = options.ttl || 0;
-    this.maxMemoryBytes = (options.maxMemoryMB || 100) * 1024 * 1024;
+    this.maxSize = options.maxSize ?? 1000;
+    this.ttl = options.ttl ?? 0;
+    this.maxMemoryBytes = (options.maxMemoryMB ?? 100) * 1024 * 1024;
     this.namespace = options.namespace || '';
-    
-    if (this.maxSize < 1) {
+
+    if (!Number.isInteger(this.maxSize) || this.maxSize < 1) {
       throw new Error('maxSize must be positive');
     }
-    if (this.ttl < 0) {
+    if (typeof this.ttl !== 'number' || !Number.isFinite(this.ttl) || this.ttl < 0) {
       throw new Error('ttl cannot be negative');
     }
-    if (this.maxMemoryBytes < 0) {
+    if (typeof this.maxMemoryBytes !== 'number' || !Number.isFinite(this.maxMemoryBytes) || this.maxMemoryBytes < 0) {
       throw new Error('maxMemoryMB cannot be negative');
     }
     if (this.namespace && typeof this.namespace !== 'string') {
       throw new TypeError('namespace must be a string');
     }
-    
+
     this.cache = new Map();
     this.head = new CacheNode(null, null);
     this.tail = new CacheNode(null, null);
     this.head.next = this.tail;
     this.tail.prev = this.head;
-    
+
     this.currentMemoryBytes = 0;
     this.hits = 0;
     this.misses = 0;
     this.evictions = 0;
     this.expirations = 0;
-    
+    this.destroyed = false;
+
     if (this.ttl > 0) {
       this.startCleanupInterval();
     }
@@ -219,6 +217,8 @@ class CacheManager {
   removeNode(node) {
     node.prev.next = node.next;
     node.next.prev = node.prev;
+    node.prev = null;
+    node.next = null;
   }
 
   /**
@@ -244,13 +244,19 @@ class CacheManager {
     return node;
   }
 
+  /**
+   * Evict least recently used entries until both the entry count and the memory
+   * budget are satisfied. A single value larger than the whole budget is not
+   * cached at all, because keeping it would break the limit it is checked against.
+   * @private
+   */
   evictIfNeeded() {
     const maxEvictionAttempts = 1000;
     let attempts = 0;
-    
+
     while (
-      (this.cache.size >= this.maxSize || 
-       this.currentMemoryBytes >= this.maxMemoryBytes) &&
+      (this.cache.size > this.maxSize ||
+       this.currentMemoryBytes > this.maxMemoryBytes) &&
       this.cache.size > 0 &&
       attempts < maxEvictionAttempts
     ) {
@@ -264,7 +270,7 @@ class CacheManager {
         break;
       }
     }
-    
+
     if (attempts >= maxEvictionAttempts) {
       const { defaultLogger } = require('../utils/logger');
       defaultLogger.warn('Cache eviction limit reached - single item may exceed memory limit');
@@ -278,7 +284,7 @@ class CacheManager {
    */
   get(key) {
     const node = this.cache.get(key);
-    
+
     if (!node) {
       this.misses++;
       return undefined;
@@ -303,6 +309,10 @@ class CacheManager {
    * @param {number} [ttl] Time to live in milliseconds (overrides default)
    */
   set(key, value, ttl) {
+    if (this.destroyed) {
+      return;
+    }
+
     const existingNode = this.cache.get(key);
     const effectiveTTL = ttl !== undefined ? ttl : this.ttl;
     const expiresAt = effectiveTTL > 0 ? Date.now() + effectiveTTL : null;
@@ -320,8 +330,11 @@ class CacheManager {
         this.cache.set(key, newNode);
         this.addToHead(newNode);
         this.currentMemoryBytes += Math.max(0, newNode.size);
-        this.evictIfNeeded();
       }
+
+      // Eviction also runs after an update: an existing entry whose value grew
+      // can push the cache past its budget just as a new entry can.
+      this.evictIfNeeded();
     } catch (error) {
       const { defaultLogger } = require('../utils/logger');
       defaultLogger.error('Cache set error:', error.message);
@@ -378,18 +391,18 @@ class CacheManager {
     const minCleanupIntervalMs = 1000;
     const maxCleanupIntervalMs = 60000;
     const ttlDivisor = 10;
-    
+
     if (this.cleanupInterval) {
       clearInterval(this.cleanupInterval);
     }
-    
+
     let intervalMs = Math.max(this.ttl / ttlDivisor, minCleanupIntervalMs);
     intervalMs = Math.min(intervalMs, maxCleanupIntervalMs);
-    
+
     this.cleanupInterval = setInterval(() => {
       this.cleanupExpired();
     }, intervalMs);
-    
+
     if (this.cleanupInterval.unref) {
       this.cleanupInterval.unref();
     }
@@ -401,9 +414,8 @@ class CacheManager {
    */
   cleanupExpired() {
     try {
-      const now = Date.now();
       let current = this.tail.prev;
-      
+
       while (current !== this.head) {
         const prev = current.prev;
         if (current.isExpired()) {
@@ -429,6 +441,7 @@ class CacheManager {
       this.cleanupInterval = null;
     }
     this.clear();
+    this.destroyed = true;
   }
 
   /**

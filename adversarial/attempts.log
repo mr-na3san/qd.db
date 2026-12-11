@@ -1,0 +1,548 @@
+# qd.db 6.2.3 adversarial attempt log
+
+Run: 2026-12-11T13:23:00.950Z
+Node: v22.23.5 on linux x64
+Attempts: 511
+Passed: 511
+Failed: 0
+Duration: 9556 ms
+
+## Summary by category
+
+| Category | Attempts | Passed | Failed |
+| --- | --- | --- | --- |
+| api-misuse | 12 | 12 | 0 |
+| backup-bad-paths | 15 | 15 | 0 |
+| batch-abuse | 5 | 5 | 0 |
+| cache-abuse | 21 | 21 | 0 |
+| concurrent-handles | 8 | 8 | 0 |
+| crafted-files | 39 | 39 | 0 |
+| hostile-keys | 82 | 82 | 0 |
+| hostile-values | 34 | 34 | 0 |
+| import-export-garbage | 16 | 16 | 0 |
+| malformed-rows | 22 | 22 | 0 |
+| mixed-keys | 39 | 39 | 0 |
+| prototype-pollution | 59 | 59 | 0 |
+| query-abuse | 39 | 39 | 0 |
+| query-shapes | 7 | 7 | 0 |
+| restore-surface | 6 | 6 | 0 |
+| serializer-round-trip | 26 | 26 | 0 |
+| transaction-abuse | 25 | 25 | 0 |
+| unicode-keys | 33 | 33 | 0 |
+| watcher-storms | 23 | 23 | 0 |
+
+## Every attempt
+
+| # | Category | Attempt | Outcome | Detail | ms |
+| --- | --- | --- | --- | --- | --- |
+| 1 | prototype-pollution | set with key "__proto__" | PASS | handled as expected | 2 |
+| 2 | prototype-pollution | set with key "constructor" | PASS | handled as expected | 0 |
+| 3 | prototype-pollution | set with key "prototype" | PASS | handled as expected | 0 |
+| 4 | prototype-pollution | set with key "__proto__.polluted" | PASS | handled as expected | 11 |
+| 5 | prototype-pollution | set with key "constructor.prototype.polluted" | PASS | handled as expected | 2 |
+| 6 | prototype-pollution | set with key "a.__proto__" | PASS | handled as expected | 2 |
+| 7 | prototype-pollution | set with key "a.constructor" | PASS | handled as expected | 2 |
+| 8 | prototype-pollution | set with key "__defineGetter__" | PASS | handled as expected | 2 |
+| 9 | prototype-pollution | set with key "__lookupGetter__" | PASS | handled as expected | 3 |
+| 10 | prototype-pollution | set with key "__lookupSetter__" | PASS | handled as expected | 2 |
+| 11 | prototype-pollution | set with key "hasOwnProperty" | PASS | handled as expected | 2 |
+| 12 | prototype-pollution | set with key "isPrototypeOf" | PASS | handled as expected | 3 |
+| 13 | prototype-pollution | set with key "propertyIsEnumerable" | PASS | handled as expected | 2 |
+| 14 | prototype-pollution | set with key "toLocaleString" | PASS | handled as expected | 2 |
+| 15 | prototype-pollution | set with key "toString" | PASS | handled as expected | 2 |
+| 16 | prototype-pollution | set with key "valueOf" | PASS | handled as expected | 2 |
+| 17 | prototype-pollution | set with key "__proto__[polluted]" | PASS | handled as expected | 2 |
+| 18 | prototype-pollution | set with key "constructor[prototype][polluted]" | PASS | handled as expected | 1 |
+| 19 | prototype-pollution | set with key "prototype.polluted" | PASS | handled as expected | 2 |
+| 20 | prototype-pollution | set with key "a/b/../../__proto__" | PASS | handled as expected | 0 |
+| 21 | prototype-pollution | set with key "__PROTO__" | PASS | handled as expected | 2 |
+| 22 | prototype-pollution | set with key "__proto" | PASS | handled as expected | 2 |
+| 23 | prototype-pollution | set with key "_proto__" | PASS | handled as expected | 2 |
+| 24 | prototype-pollution | set with key "__proto___" | PASS | handled as expected | 1 |
+| 25 | prototype-pollution | set with key "Object.prototype.polluted" | PASS | handled as expected | 2 |
+| 26 | prototype-pollution | set with key "Array.prototype.polluted" | PASS | handled as expected | 2 |
+| 27 | prototype-pollution | set with key "Object" | PASS | handled as expected | 2 |
+| 28 | prototype-pollution | set with key "Function" | PASS | handled as expected | 2 |
+| 29 | prototype-pollution | set with key "Object.create" | PASS | handled as expected | 2 |
+| 30 | prototype-pollution | set with key "eval" | PASS | handled as expected | 2 |
+| 31 | prototype-pollution | set with key "globalThis" | PASS | handled as expected | 1 |
+| 32 | prototype-pollution | set with key "process" | PASS | handled as expected | 2 |
+| 33 | prototype-pollution | set with key "require" | PASS | handled as expected | 2 |
+| 34 | prototype-pollution | set with key "module" | PASS | handled as expected | 2 |
+| 35 | prototype-pollution | set with key "exports" | PASS | handled as expected | 2 |
+| 36 | prototype-pollution | set with key "__dirname" | PASS | handled as expected | 1 |
+| 37 | prototype-pollution | set with key "__filename" | PASS | handled as expected | 2 |
+| 38 | prototype-pollution | set with key "a.__proto__.polluted" | PASS | handled as expected | 2 |
+| 39 | prototype-pollution | set with key "__proto__\u0000" | PASS | handled as expected | 0 |
+| 40 | prototype-pollution | set with key " __proto__" | PASS | handled as expected | 2 |
+| 41 | prototype-pollution | set with key "__proto__ " | PASS | handled as expected | 6 |
+| 42 | prototype-pollution | set with key "__proto__:" | PASS | handled as expected | 2 |
+| 43 | prototype-pollution | set with key "proto" | PASS | handled as expected | 2 |
+| 44 | prototype-pollution | bulkSet with reserved key __proto__ | PASS | handled as expected | 2 |
+| 45 | prototype-pollution | JSON backend with reserved key __proto__ | PASS | handled as expected | 1 |
+| 46 | prototype-pollution | bulkSet with reserved key constructor | PASS | handled as expected | 2 |
+| 47 | prototype-pollution | JSON backend with reserved key constructor | PASS | handled as expected | 0 |
+| 48 | prototype-pollution | bulkSet with reserved key prototype | PASS | handled as expected | 2 |
+| 49 | prototype-pollution | JSON backend with reserved key prototype | PASS | handled as expected | 0 |
+| 50 | prototype-pollution | query select of __proto__ | PASS | handled as expected | 3 |
+| 51 | prototype-pollution | query where on __proto__ | PASS | handled as expected | 3 |
+| 52 | prototype-pollution | query select of constructor | PASS | handled as expected | 1 |
+| 53 | prototype-pollution | query where on constructor | PASS | handled as expected | 2 |
+| 54 | prototype-pollution | query select of prototype | PASS | handled as expected | 2 |
+| 55 | prototype-pollution | query where on prototype | PASS | handled as expected | 3 |
+| 56 | prototype-pollution | query select of __proto__.polluted | PASS | handled as expected | 2 |
+| 57 | prototype-pollution | query where on __proto__.polluted | PASS | handled as expected | 1 |
+| 58 | prototype-pollution | query select of constructor.prototype | PASS | handled as expected | 2 |
+| 59 | prototype-pollution | query where on constructor.prototype | PASS | handled as expected | 2 |
+| 60 | hostile-keys | set/get/delete key "" | PASS | handled as expected | 1 |
+| 61 | hostile-keys | set/get/delete key " " | PASS | handled as expected | 0 |
+| 62 | hostile-keys | set/get/delete key "\t" | PASS | handled as expected | 0 |
+| 63 | hostile-keys | set/get/delete key "\n" | PASS | handled as expected | 0 |
+| 64 | hostile-keys | set/get/delete key "\r" | PASS | handled as expected | 0 |
+| 65 | hostile-keys | set/get/delete key "  x  " | PASS | handled as expected | 3 |
+| 66 | hostile-keys | set/get/delete key "a\"b" | PASS | handled as expected | 0 |
+| 67 | hostile-keys | set/get/delete key "a'b" | PASS | handled as expected | 0 |
+| 68 | hostile-keys | set/get/delete key "a;b" | PASS | handled as expected | 0 |
+| 69 | hostile-keys | set/get/delete key "a\\b" | PASS | handled as expected | 0 |
+| 70 | hostile-keys | set/get/delete key "a/b" | PASS | handled as expected | 0 |
+| 71 | hostile-keys | set/get/delete key "a\u0000b" | PASS | handled as expected | 0 |
+| 72 | hostile-keys | set/get/delete key "a\u0001b" | PASS | handled as expected | 0 |
+| 73 | hostile-keys | set/get/delete key "a\u001fb" | PASS | handled as expected | 0 |
+| 74 | hostile-keys | set/get/delete key "ab" | PASS | handled as expected | 1 |
+| 75 | hostile-keys | set/get/delete key "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx | PASS | handled as expected | 0 |
+| 76 | hostile-keys | set/get/delete key "../../etc/passwd" | PASS | handled as expected | 0 |
+| 77 | hostile-keys | set/get/delete key "..\\..\\windows" | PASS | handled as expected | 0 |
+| 78 | hostile-keys | set/get/delete key "DROP TABLE data;--" | PASS | handled as expected | 0 |
+| 79 | hostile-keys | set/get/delete key "1' OR '1'='1" | PASS | handled as expected | 0 |
+| 80 | hostile-keys | set/get/delete key "key%" | PASS | handled as expected | 4 |
+| 81 | hostile-keys | set/get/delete key "key_" | PASS | handled as expected | 2 |
+| 82 | hostile-keys | set/get/delete key "key\\" | PASS | handled as expected | 1 |
+| 83 | hostile-keys | set/get/delete key "﷐" | PASS | handled as expected | 0 |
+| 84 | hostile-keys | set/get/delete key "￾" | PASS | handled as expected | 0 |
+| 85 | hostile-keys | set/get/delete key "café" | PASS | handled as expected | 0 |
+| 86 | hostile-keys | set/get/delete key "\ud800" | PASS | handled as expected | 0 |
+| 87 | hostile-keys | set/get/delete key "a\udc00b" | PASS | handled as expected | 0 |
+| 88 | hostile-keys | set/get/delete key "ünïcødé" | PASS | handled as expected | 2 |
+| 89 | hostile-keys | set/get/delete key "🚀🚀" | PASS | handled as expected | 2 |
+| 90 | hostile-keys | set/get/delete key "مرحبا" | PASS | handled as expected | 2 |
+| 91 | hostile-keys | set/get/delete key "key with spaces" | PASS | handled as expected | 2 |
+| 92 | hostile-keys | set/get/delete key "key\twith\ttabs" | PASS | handled as expected | 0 |
+| 93 | hostile-keys | set/get/delete key "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa | PASS | handled as expected | 2 |
+| 94 | hostile-keys | set/get/delete key "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk | PASS | handled as expected | 2 |
+| 95 | hostile-keys | set/get/delete key "0" | PASS | handled as expected | 2 |
+| 96 | hostile-keys | set/get/delete key "-1" | PASS | handled as expected | 2 |
+| 97 | hostile-keys | set/get/delete key "true" | PASS | handled as expected | 2 |
+| 98 | hostile-keys | set/get/delete key "null" | PASS | handled as expected | 2 |
+| 99 | hostile-keys | set/get/delete key "undefined" | PASS | handled as expected | 2 |
+| 100 | hostile-keys | set/get/delete key "NaN" | PASS | handled as expected | 2 |
+| 101 | hostile-keys | set/get/delete key "Infinity" | PASS | handled as expected | 2 |
+| 102 | hostile-keys | set/get/delete key "a:b:c" | PASS | handled as expected | 2 |
+| 103 | hostile-keys | set/get/delete key "a::b" | PASS | handled as expected | 2 |
+| 104 | hostile-keys | set/get/delete key ":leading" | PASS | handled as expected | 2 |
+| 105 | hostile-keys | set/get/delete key "trailing:" | PASS | handled as expected | 2 |
+| 106 | hostile-keys | set/get/delete key "." | PASS | handled as expected | 2 |
+| 107 | hostile-keys | set/get/delete key ".." | PASS | handled as expected | 2 |
+| 108 | hostile-keys | set/get/delete key "..." | PASS | handled as expected | 2 |
+| 109 | hostile-keys | set/get/delete key "~" | PASS | handled as expected | 3 |
+| 110 | hostile-keys | set/get/delete key "*" | PASS | handled as expected | 2 |
+| 111 | hostile-keys | set/get/delete key "?" | PASS | handled as expected | 3 |
+| 112 | hostile-keys | set/get/delete key "#" | PASS | handled as expected | 2 |
+| 113 | hostile-keys | set/get/delete key "@" | PASS | handled as expected | 2 |
+| 114 | hostile-keys | set/get/delete key "$" | PASS | handled as expected | 2 |
+| 115 | hostile-keys | set/get/delete key "%s" | PASS | handled as expected | 2 |
+| 116 | hostile-keys | set/get/delete key "%d" | PASS | handled as expected | 3 |
+| 117 | hostile-keys | set/get/delete key "{}" | PASS | handled as expected | 2 |
+| 118 | hostile-keys | set/get/delete key "[]" | PASS | handled as expected | 2 |
+| 119 | hostile-keys | set/get/delete key "{{}}" | PASS | handled as expected | 2 |
+| 120 | hostile-keys | set/get/delete key "<script>" | PASS | handled as expected | 2 |
+| 121 | hostile-keys | set/get/delete key "</script>" | PASS | handled as expected | 0 |
+| 122 | hostile-keys | set/get/delete key "&amp;" | PASS | handled as expected | 0 |
+| 123 | hostile-keys | set/get/delete key "​" | PASS | handled as expected | 2 |
+| 124 | hostile-keys | set/get/delete key "﻿" | PASS | handled as expected | 1 |
+| 125 | hostile-keys | set/get/delete key "line1\nline2" | PASS | handled as expected | 0 |
+| 126 | hostile-keys | set/get/delete key "key\r\n" | PASS | handled as expected | 0 |
+| 127 | hostile-keys | set/get/delete key "tab\tseparated" | PASS | handled as expected | 0 |
+| 128 | hostile-keys | non-string key 0 | PASS | handled as expected | 0 |
+| 129 | hostile-keys | non-string key 1 | PASS | handled as expected | 0 |
+| 130 | hostile-keys | non-string key -1 | PASS | handled as expected | 0 |
+| 131 | hostile-keys | non-string key 1.5 | PASS | handled as expected | 1 |
+| 132 | hostile-keys | non-string key NaN | PASS | handled as expected | 0 |
+| 133 | hostile-keys | non-string key true | PASS | handled as expected | 0 |
+| 134 | hostile-keys | non-string key false | PASS | handled as expected | 0 |
+| 135 | hostile-keys | non-string key null | PASS | handled as expected | 0 |
+| 136 | hostile-keys | non-string key undefined | PASS | handled as expected | 0 |
+| 137 | hostile-keys | non-string key [object Object] | PASS | handled as expected | 0 |
+| 138 | hostile-keys | non-string key  | PASS | handled as expected | 0 |
+| 139 | hostile-keys | non-string key () => {} | PASS | handled as expected | 1 |
+| 140 | hostile-keys | non-string key Symbol(k) | PASS | handled as expected | 0 |
+| 141 | hostile-keys | non-string key 10 | PASS | handled as expected | 0 |
+| 142 | hostile-values | set a undefined | PASS | handled as expected | 2 |
+| 143 | hostile-values | set a function | PASS | handled as expected | 2 |
+| 144 | hostile-values | set a async function | PASS | handled as expected | 2 |
+| 145 | hostile-values | set a generator | PASS | handled as expected | 2 |
+| 146 | hostile-values | set a symbol | PASS | handled as expected | 1 |
+| 147 | hostile-values | set a symbol iterator | PASS | handled as expected | 2 |
+| 148 | hostile-values | set a circular object | PASS | handled as expected | 1 |
+| 149 | hostile-values | set a circular array | PASS | handled as expected | 0 |
+| 150 | hostile-values | set a deep circular | PASS | handled as expected | 0 |
+| 151 | hostile-values | set a invalid date | PASS | handled as expected | 0 |
+| 152 | hostile-values | set a proxy that throws | PASS | handled as expected | 0 |
+| 153 | hostile-values | set a object with throwing getter | PASS | handled as expected | 0 |
+| 154 | hostile-values | set a class instance | PASS | handled as expected | 4 |
+| 155 | hostile-values | set a frozen object | PASS | handled as expected | 2 |
+| 156 | hostile-values | set a sealed object | PASS | handled as expected | 1 |
+| 157 | hostile-values | set a null prototype object | PASS | handled as expected | 2 |
+| 158 | hostile-values | set a sparse array | PASS | handled as expected | 2 |
+| 159 | hostile-values | set a array with undefined | PASS | handled as expected | 2 |
+| 160 | hostile-values | set a array with functions | PASS | handled as expected | 2 |
+| 161 | hostile-values | set a nested symbols | PASS | handled as expected | 2 |
+| 162 | hostile-values | set a huge number | PASS | handled as expected | 1 |
+| 163 | hostile-values | set a tiny number | PASS | handled as expected | 2 |
+| 164 | hostile-values | set a negative zero | PASS | handled as expected | 2 |
+| 165 | hostile-values | set a empty string | PASS | handled as expected | 2 |
+| 166 | hostile-values | set a very long string | PASS | handled as expected | 3 |
+| 167 | hostile-values | set a unicode string | PASS | handled as expected | 2 |
+| 168 | hostile-values | set a regex with flags | PASS | handled as expected | 2 |
+| 169 | hostile-values | set a empty set | PASS | handled as expected | 2 |
+| 170 | hostile-values | set a empty map | PASS | handled as expected | 1 |
+| 171 | hostile-values | set a buffer | PASS | handled as expected | 2 |
+| 172 | hostile-values | set a bigint negative | PASS | handled as expected | 2 |
+| 173 | hostile-values | set a bigint huge | PASS | handled as expected | 2 |
+| 174 | hostile-values | set a typed array | PASS | handled as expected | 0 |
+| 175 | hostile-values | set a arraybuffer | PASS | handled as expected | 2 |
+| 176 | malformed-rows | read a row containing truncated json | PASS | handled as expected | 3 |
+| 177 | malformed-rows | read a row containing plain text | PASS | handled as expected | 3 |
+| 178 | malformed-rows | read a row containing empty string | PASS | handled as expected | 3 |
+| 179 | malformed-rows | read a row containing json null | PASS | handled as expected | 2 |
+| 180 | malformed-rows | read a row containing json number | PASS | handled as expected | 3 |
+| 181 | malformed-rows | read a row containing json string | PASS | handled as expected | 3 |
+| 182 | malformed-rows | read a row containing json array | PASS | handled as expected | 3 |
+| 183 | malformed-rows | read a row containing bad marker date | PASS | handled as expected | 3 |
+| 184 | malformed-rows | read a row containing bad marker bigint | PASS | handled as expected | 2 |
+| 185 | malformed-rows | read a row containing bad marker set | PASS | handled as expected | 3 |
+| 186 | malformed-rows | read a row containing bad marker map | PASS | handled as expected | 3 |
+| 187 | malformed-rows | read a row containing bad marker buffer | PASS | handled as expected | 2 |
+| 188 | malformed-rows | read a row containing unknown marker | PASS | handled as expected | 3 |
+| 189 | malformed-rows | read a row containing nested marker | PASS | handled as expected | 2 |
+| 190 | malformed-rows | read a row containing prototype key inside | PASS | handled as expected | 3 |
+| 191 | malformed-rows | read a row containing very deep json | PASS | handled as expected | 3 |
+| 192 | malformed-rows | read a row containing unicode escape | PASS | handled as expected | 2 |
+| 193 | malformed-rows | read a row containing huge row | PASS | handled as expected | 5 |
+| 194 | malformed-rows | read a row with a NULL value | PASS | handled as expected | 5 |
+| 195 | malformed-rows | read a row with a integer value | PASS | handled as expected | 3 |
+| 196 | malformed-rows | read a row with a blob value | PASS | handled as expected | 2 |
+| 197 | malformed-rows | read a row with a empty text value | PASS | handled as expected | 3 |
+| 198 | crafted-files | json database containing empty file | PASS | handled as expected | 1 |
+| 199 | crafted-files | sqlite database containing empty file | PASS | handled as expected | 1 |
+| 200 | crafted-files | json database containing random bytes | PASS | handled as expected | 1 |
+| 201 | crafted-files | sqlite database containing random bytes | PASS | handled as expected | 1 |
+| 202 | crafted-files | json database containing sqlite header only | PASS | handled as expected | 0 |
+| 203 | crafted-files | sqlite database containing sqlite header only | PASS | handled as expected | 0 |
+| 204 | crafted-files | json database containing text file | PASS | handled as expected | 1 |
+| 205 | crafted-files | sqlite database containing text file | PASS | handled as expected | 0 |
+| 206 | crafted-files | json database containing json array | PASS | handled as expected | 1 |
+| 207 | crafted-files | sqlite database containing json array | PASS | handled as expected | 0 |
+| 208 | crafted-files | json database containing json string | PASS | handled as expected | 1 |
+| 209 | crafted-files | sqlite database containing json string | PASS | handled as expected | 1 |
+| 210 | crafted-files | json database containing json number | PASS | handled as expected | 0 |
+| 211 | crafted-files | sqlite database containing json number | PASS | handled as expected | 1 |
+| 212 | crafted-files | json database containing json null | PASS | handled as expected | 0 |
+| 213 | crafted-files | sqlite database containing json null | PASS | handled as expected | 1 |
+| 214 | crafted-files | json database containing broken json | PASS | handled as expected | 0 |
+| 215 | crafted-files | sqlite database containing broken json | PASS | handled as expected | 0 |
+| 216 | crafted-files | json database containing json with proto | PASS | handled as expected | 1 |
+| 217 | crafted-files | sqlite database containing json with proto | PASS | handled as expected | 0 |
+| 218 | crafted-files | json database containing json with constructor | PASS | handled as expected | 1 |
+| 219 | crafted-files | sqlite database containing json with constructor | PASS | handled as expected | 0 |
+| 220 | crafted-files | json database containing json nested deep | PASS | handled as expected | 0 |
+| 221 | crafted-files | sqlite database containing json nested deep | PASS | handled as expected | 1 |
+| 222 | crafted-files | json database containing json huge value | PASS | handled as expected | 0 |
+| 223 | crafted-files | sqlite database containing json huge value | PASS | handled as expected | 1 |
+| 224 | crafted-files | json database containing json duplicate keys | PASS | handled as expected | 0 |
+| 225 | crafted-files | sqlite database containing json duplicate keys | PASS | handled as expected | 0 |
+| 226 | crafted-files | json database containing json with bom | PASS | handled as expected | 2 |
+| 227 | crafted-files | sqlite database containing json with bom | PASS | handled as expected | 0 |
+| 228 | crafted-files | json database containing json trailing garbage | PASS | handled as expected | 1 |
+| 229 | crafted-files | sqlite database containing json trailing garbage | PASS | handled as expected | 0 |
+| 230 | crafted-files | json database containing json with null byte | PASS | handled as expected | 1 |
+| 231 | crafted-files | sqlite database containing json with null byte | PASS | handled as expected | 1 |
+| 232 | crafted-files | sqlite database with no tables | PASS | handled as expected | 1 |
+| 233 | crafted-files | sqlite database with wrong table name | PASS | handled as expected | 2 |
+| 234 | crafted-files | sqlite database with wrong columns | PASS | handled as expected | 1 |
+| 235 | crafted-files | sqlite database with data as a view | PASS | handled as expected | 1 |
+| 236 | crafted-files | sqlite database with duplicate rows allowed | PASS | handled as expected | 2 |
+| 237 | transaction-abuse | transaction whose callback throws | PASS | handled as expected | 3 |
+| 238 | transaction-abuse | transaction whose callback rejects later | PASS | handled as expected | 3 |
+| 239 | transaction-abuse | transaction whose callback returns a value | PASS | handled as expected | 2 |
+| 240 | transaction-abuse | transaction whose callback is synchronous | PASS | handled as expected | 2 |
+| 241 | transaction-abuse | transaction whose invalid key | PASS | handled as expected | 2 |
+| 242 | transaction-abuse | transaction whose invalid value | PASS | handled as expected | 3 |
+| 243 | transaction-abuse | transaction whose reserved key | PASS | handled as expected | 2 |
+| 244 | transaction-abuse | transaction whose delete missing key | PASS | handled as expected | 2 |
+| 245 | transaction-abuse | transaction whose read missing key | PASS | handled as expected | 2 |
+| 246 | transaction-abuse | transaction whose write then delete | PASS | handled as expected | 2 |
+| 247 | transaction-abuse | transaction whose delete then write | PASS | handled as expected | 2 |
+| 248 | transaction-abuse | transaction whose circular value | PASS | handled as expected | 2 |
+| 249 | transaction-abuse | transaction whose huge value | PASS | handled as expected | 4 |
+| 250 | transaction-abuse | transaction whose many keys | PASS | handled as expected | 3 |
+| 251 | transaction-abuse | transaction whose nested transaction | PASS | handled as expected | 3 |
+| 252 | transaction-abuse | transaction whose throw after many writes | PASS | handled as expected | 2 |
+| 253 | transaction-abuse | transaction whose error with a path in the message | PASS | handled as expected | 2 |
+| 254 | transaction-abuse | transaction whose error without a message | PASS | handled as expected | 2 |
+| 255 | transaction-abuse | nested transaction | PASS | handled as expected | 2 |
+| 256 | transaction-abuse | nested failing transaction | PASS | handled as expected | 2 |
+| 257 | transaction-abuse | restore inside a transaction | PASS | handled as expected | 2 |
+| 258 | transaction-abuse | clear inside a transaction | PASS | handled as expected | 2 |
+| 259 | transaction-abuse | bulk operations inside a transaction | PASS | handled as expected | 2 |
+| 260 | transaction-abuse | many concurrent transactions | PASS | handled as expected | 4 |
+| 261 | transaction-abuse | transaction after destroy | PASS | handled as expected | 2 |
+| 262 | watcher-storms | watcher with a exact key pattern | PASS | handled as expected | 4 |
+| 263 | watcher-storms | watcher with a wildcard pattern | PASS | handled as expected | 5 |
+| 264 | watcher-storms | watcher with a prefix wildcard pattern | PASS | handled as expected | 5 |
+| 265 | watcher-storms | watcher with a suffix wildcard pattern | PASS | handled as expected | 4 |
+| 266 | watcher-storms | watcher with a regex pattern | PASS | handled as expected | 6 |
+| 267 | watcher-storms | watcher with a global regex pattern | PASS | handled as expected | 4 |
+| 268 | watcher-storms | watcher with a empty string pattern | PASS | handled as expected | 5 |
+| 269 | watcher-storms | watcher with a very long pattern pattern | PASS | handled as expected | 4 |
+| 270 | watcher-storms | watcher with a dot star pattern | PASS | handled as expected | 5 |
+| 271 | watcher-storms | watcher with a bracket pattern pattern | PASS | handled as expected | 4 |
+| 272 | watcher-storms | watcher with a question mark pattern | PASS | handled as expected | 4 |
+| 273 | watcher-storms | watcher with a dollar pattern | PASS | handled as expected | 4 |
+| 274 | watcher-storms | watcher with a caret pattern | PASS | handled as expected | 4 |
+| 275 | watcher-storms | watcher with a pipe pattern | PASS | handled as expected | 4 |
+| 276 | watcher-storms | watcher with a parens pattern | PASS | handled as expected | 6 |
+| 277 | watcher-storms | watcher that throws every time | PASS | handled as expected | 5 |
+| 278 | watcher-storms | watcher that throws on the first call | PASS | handled as expected | 4 |
+| 279 | watcher-storms | watcher that mutates the database | PASS | handled as expected | 5 |
+| 280 | watcher-storms | watcher that unwatches itself | PASS | handled as expected | 5 |
+| 281 | watcher-storms | watcher that adds another watcher | PASS | handled as expected | 4 |
+| 282 | watcher-storms | one thousand watchers on the same key | PASS | handled as expected | 3 |
+| 283 | watcher-storms | a listener that throws on every event type | PASS | handled as expected | 4 |
+| 284 | watcher-storms | a watcher storm with unawaited writes | PASS | handled as expected | 25 |
+| 285 | concurrent-handles | two handles writing the same key | PASS | handled as expected | 6 |
+| 286 | concurrent-handles | two handles on a JSON file | PASS | handled as expected | 5 |
+| 287 | concurrent-handles | destroying one handle while the other writes | PASS | handled as expected | 4 |
+| 288 | concurrent-handles | parallel writes on one handle | PASS | handled as expected | 69 |
+| 289 | concurrent-handles | parallel JSON writes on one handle | PASS | handled as expected | 74 |
+| 290 | concurrent-handles | parallel add on one key | PASS | handled as expected | 2530 |
+| 291 | concurrent-handles | streaming while another handle writes | PASS | handled as expected | 5 |
+| 292 | concurrent-handles | backup while another handle writes | PASS | handled as expected | 11 |
+| 293 | backup-bad-paths | backup to empty string | PASS | handled as expected | 3 |
+| 294 | backup-bad-paths | backup to whitespace | PASS | handled as expected | 1 |
+| 295 | backup-bad-paths | backup to null | PASS | handled as expected | 2 |
+| 296 | backup-bad-paths | backup to undefined | PASS | handled as expected | 2 |
+| 297 | backup-bad-paths | backup to number | PASS | handled as expected | 2 |
+| 298 | backup-bad-paths | backup to object | PASS | handled as expected | 2 |
+| 299 | backup-bad-paths | backup to array | PASS | handled as expected | 2 |
+| 300 | backup-bad-paths | backup to existing directory | PASS | handled as expected | 4 |
+| 301 | backup-bad-paths | backup to read-only directory | PASS | handled as expected | 2 |
+| 302 | backup-bad-paths | backup to path through a file | PASS | handled as expected | 2 |
+| 303 | backup-bad-paths | backup to over-long name | PASS | handled as expected | 2 |
+| 304 | backup-bad-paths | backup to null byte in name | PASS | handled as expected | 3 |
+| 305 | backup-bad-paths | backup to the database itself | PASS | handled as expected | 1 |
+| 306 | backup-bad-paths | backup to dot path | PASS | handled as expected | 3 |
+| 307 | backup-bad-paths | backup to dot dot path | PASS | handled as expected | 2 |
+| 308 | import-export-garbage | restore from a file with empty file | PASS | handled as expected | 3 |
+| 309 | import-export-garbage | restore from a file with not json | PASS | handled as expected | 2 |
+| 310 | import-export-garbage | restore from a file with json array | PASS | handled as expected | 4 |
+| 311 | import-export-garbage | restore from a file with missing data | PASS | handled as expected | 3 |
+| 312 | import-export-garbage | restore from a file with bad version | PASS | handled as expected | 3 |
+| 313 | import-export-garbage | restore from a file with bad timestamp | PASS | handled as expected | 2 |
+| 314 | import-export-garbage | restore from a file with entries mismatch | PASS | handled as expected | 2 |
+| 315 | import-export-garbage | restore from a file with reserved key | PASS | handled as expected | 3 |
+| 316 | import-export-garbage | restore from a file with quoted key | PASS | handled as expected | 2 |
+| 317 | import-export-garbage | restore from a file with null value entry | PASS | handled as expected | 3 |
+| 318 | import-export-garbage | restore from a file with data as array | PASS | handled as expected | 3 |
+| 319 | import-export-garbage | restore from a file with truncated | PASS | handled as expected | 2 |
+| 320 | import-export-garbage | restore from a file with deeply nested | PASS | handled as expected | 4 |
+| 321 | import-export-garbage | restore from a file with future version | PASS | handled as expected | 2 |
+| 322 | import-export-garbage | restore from the database file itself | PASS | handled as expected | 3 |
+| 323 | import-export-garbage | restore a backup of another backend | PASS | handled as expected | 7 |
+| 324 | query-abuse | query with non-string prefix | PASS | handled as expected | 2 |
+| 325 | query-abuse | query with empty prefix | PASS | handled as expected | 3 |
+| 326 | query-abuse | query with whitespace prefix | PASS | handled as expected | 2 |
+| 327 | query-abuse | query with wildcard prefix | PASS | handled as expected | 2 |
+| 328 | query-abuse | query with underscore prefix | PASS | handled as expected | 3 |
+| 329 | query-abuse | query with backslash prefix | PASS | handled as expected | 2 |
+| 330 | query-abuse | query with null prefix | PASS | handled as expected | 2 |
+| 331 | query-abuse | query with non-regex keyMatches | PASS | handled as expected | 2 |
+| 332 | query-abuse | query with null keyMatches | PASS | handled as expected | 2 |
+| 333 | query-abuse | query with empty field | PASS | handled as expected | 3 |
+| 334 | query-abuse | query with unknown operator | PASS | handled as expected | 2 |
+| 335 | query-abuse | query with sql injection operator | PASS | handled as expected | 2 |
+| 336 | query-abuse | query with undefined value | PASS | handled as expected | 3 |
+| 337 | query-abuse | query with in with a string | PASS | handled as expected | 3 |
+| 338 | query-abuse | query with in with a number | PASS | handled as expected | 2 |
+| 339 | query-abuse | query with limit zero | PASS | handled as expected | 3 |
+| 340 | query-abuse | query with limit negative | PASS | handled as expected | 3 |
+| 341 | query-abuse | query with limit float | PASS | handled as expected | 3 |
+| 342 | query-abuse | query with limit string | PASS | handled as expected | 2 |
+| 343 | query-abuse | query with offset negative | PASS | handled as expected | 2 |
+| 344 | query-abuse | query with offset float | PASS | handled as expected | 2 |
+| 345 | query-abuse | query with sort empty field | PASS | handled as expected | 4 |
+| 346 | query-abuse | query with sort bad order | PASS | handled as expected | 3 |
+| 347 | query-abuse | query with sort numeric order | PASS | handled as expected | 2 |
+| 348 | query-abuse | query with select undefined | PASS | handled as expected | 3 |
+| 349 | query-abuse | query with whereMultiple not an array | PASS | handled as expected | 2 |
+| 350 | query-abuse | query with whereMultiple null entry | PASS | handled as expected | 2 |
+| 351 | query-abuse | query with whereMultiple bad operator | PASS | handled as expected | 2 |
+| 352 | query-abuse | query with huge limit | PASS | handled as expected | 2 |
+| 353 | query-abuse | query with huge offset | PASS | handled as expected | 2 |
+| 354 | query-abuse | nested field path prototype | PASS | handled as expected | 2 |
+| 355 | query-abuse | nested field path proto | PASS | handled as expected | 3 |
+| 356 | query-abuse | nested field path nested proto | PASS | handled as expected | 2 |
+| 357 | query-abuse | nested field path constructor | PASS | handled as expected | 2 |
+| 358 | query-abuse | nested field path deep path | PASS | handled as expected | 2 |
+| 359 | query-abuse | nested field path array index | PASS | handled as expected | 3 |
+| 360 | query-abuse | query after destroy | PASS | handled as expected | 0 |
+| 361 | query-abuse | a catastrophic regex | PASS | handled as expected | 5 |
+| 362 | query-abuse | pluck of a missing field | PASS | handled as expected | 3 |
+| 363 | cache-abuse | cache configured with size one | PASS | handled as expected | 21 |
+| 364 | cache-abuse | cache configured with zero ttl | PASS | handled as expected | 14 |
+| 365 | cache-abuse | cache configured with tiny memory | PASS | handled as expected | 25 |
+| 366 | cache-abuse | cache configured with large size | PASS | handled as expected | 40 |
+| 367 | cache-abuse | cache configured with no cache | PASS | handled as expected | 21 |
+| 368 | cache-abuse | constructor rejects cacheSize zero | PASS | handled as expected | 0 |
+| 369 | cache-abuse | constructor rejects cacheSize negative | PASS | handled as expected | 0 |
+| 370 | cache-abuse | constructor rejects cacheSize float | PASS | handled as expected | 0 |
+| 371 | cache-abuse | constructor rejects cacheTTL negative | PASS | handled as expected | 0 |
+| 372 | cache-abuse | constructor rejects cacheTTL float | PASS | handled as expected | 0 |
+| 373 | cache-abuse | constructor rejects cacheMaxMemoryMB zero | PASS | handled as expected | 0 |
+| 374 | cache-abuse | constructor rejects cacheMaxMemoryMB negative | PASS | handled as expected | 0 |
+| 375 | cache-abuse | constructor rejects cache as a string | PASS | handled as expected | 0 |
+| 376 | cache-abuse | constructor rejects batch as a number | PASS | handled as expected | 0 |
+| 377 | cache-abuse | constructor rejects unknown option | PASS | handled as expected | 0 |
+| 378 | cache-abuse | constructor rejects timeout zero | PASS | handled as expected | 1 |
+| 379 | cache-abuse | constructor rejects batchSize zero | PASS | handled as expected | 0 |
+| 380 | cache-abuse | constructor rejects batchDelay negative | PASS | handled as expected | 0 |
+| 381 | cache-abuse | constructor rejects operationTimeout zero | PASS | handled as expected | 0 |
+| 382 | cache-abuse | constructor rejects walMode as a string | PASS | handled as expected | 0 |
+| 383 | cache-abuse | a cache full of large values | PASS | handled as expected | 5 |
+| 384 | api-misuse | every method after destroy | PASS | handled as expected | 3 |
+| 385 | api-misuse | bulkSet with malformed entries | PASS | handled as expected | 3 |
+| 386 | api-misuse | bulkDelete with malformed keys | PASS | handled as expected | 2 |
+| 387 | api-misuse | stream broken out of early | PASS | handled as expected | 4 |
+| 388 | api-misuse | findKeys with a non-regex | PASS | handled as expected | 1 |
+| 389 | api-misuse | warmCache with nonsense | PASS | handled as expected | 0 |
+| 390 | api-misuse | getStats shape after heavy use | PASS | handled as expected | 5058 |
+| 391 | api-misuse | resetStats then getStats | PASS | handled as expected | 3 |
+| 392 | api-misuse | destroy twice and then again | PASS | handled as expected | 3 |
+| 393 | api-misuse | flush on an empty queue | PASS | handled as expected | 1 |
+| 394 | api-misuse | constructor with hostile filenames | PASS | handled as expected | 2 |
+| 395 | api-misuse | options object with a prototype chain | PASS | handled as expected | 53 |
+| 396 | unicode-keys | key "\u0001" | PASS | handled as expected | 0 |
+| 397 | unicode-keys | key "\u001f" | PASS | handled as expected | 0 |
+| 398 | unicode-keys | key "" | PASS | handled as expected | 0 |
+| 399 | unicode-keys | key "" | PASS | handled as expected | 3 |
+| 400 | unicode-keys | key "" | PASS | handled as expected | 2 |
+| 401 | unicode-keys | key " " | PASS | handled as expected | 0 |
+| 402 | unicode-keys | key "​" | PASS | handled as expected | 1 |
+| 403 | unicode-keys | key "‌" | PASS | handled as expected | 2 |
+| 404 | unicode-keys | key "‍" | PASS | handled as expected | 2 |
+| 405 | unicode-keys | key " " | PASS | handled as expected | 0 |
+| 406 | unicode-keys | key " " | PASS | handled as expected | 0 |
+| 407 | unicode-keys | key "‮" | PASS | handled as expected | 3 |
+| 408 | unicode-keys | key "⁦" | PASS | handled as expected | 1 |
+| 409 | unicode-keys | key "⁩" | PASS | handled as expected | 3 |
+| 410 | unicode-keys | key "﻿" | PASS | handled as expected | 0 |
+| 411 | unicode-keys | key "�" | PASS | handled as expected | 2 |
+| 412 | unicode-keys | key "￿" | PASS | handled as expected | 0 |
+| 413 | unicode-keys | key "퟿" | PASS | handled as expected | 2 |
+| 414 | unicode-keys | key "" | PASS | handled as expected | 2 |
+| 415 | unicode-keys | key "" | PASS | handled as expected | 1 |
+| 416 | unicode-keys | key "ﬀ" | PASS | handled as expected | 2 |
+| 417 | unicode-keys | key "́" | PASS | handled as expected | 2 |
+| 418 | unicode-keys | key "̀́" | PASS | handled as expected | 2 |
+| 419 | unicode-keys | key "á" | PASS | handled as expected | 0 |
+| 420 | unicode-keys | key "é" | PASS | handled as expected | 1 |
+| 421 | unicode-keys | key "אב" | PASS | handled as expected | 1 |
+| 422 | unicode-keys | key "ال" | PASS | handled as expected | 2 |
+| 423 | unicode-keys | key "中文" | PASS | handled as expected | 2 |
+| 424 | unicode-keys | key "😀" | PASS | handled as expected | 2 |
+| 425 | unicode-keys | key "🌍🌎" | PASS | handled as expected | 1 |
+| 426 | unicode-keys | key "a b" | PASS | handled as expected | 2 |
+| 427 | unicode-keys | key "a b" | PASS | handled as expected | 2 |
+| 428 | unicode-keys | key "a﻿b" | PASS | handled as expected | 2 |
+| 429 | serializer-round-trip | round trip a date | PASS | handled as expected | 3 |
+| 430 | serializer-round-trip | round trip a invalid date | PASS | handled as expected | 0 |
+| 431 | serializer-round-trip | round trip a regex | PASS | handled as expected | 2 |
+| 432 | serializer-round-trip | round trip a set | PASS | handled as expected | 2 |
+| 433 | serializer-round-trip | round trip a map | PASS | handled as expected | 2 |
+| 434 | serializer-round-trip | round trip a buffer | PASS | handled as expected | 1 |
+| 435 | serializer-round-trip | round trip a bigint | PASS | handled as expected | 2 |
+| 436 | serializer-round-trip | round trip a typed int8 | PASS | handled as expected | 2 |
+| 437 | serializer-round-trip | round trip a typed bigint | PASS | handled as expected | 0 |
+| 438 | serializer-round-trip | round trip a dataview | PASS | handled as expected | 2 |
+| 439 | serializer-round-trip | round trip a arraybuffer | PASS | handled as expected | 2 |
+| 440 | serializer-round-trip | round trip a error | PASS | handled as expected | 2 |
+| 441 | serializer-round-trip | round trip a empty object | PASS | handled as expected | 2 |
+| 442 | serializer-round-trip | round trip a empty array | PASS | handled as expected | 2 |
+| 443 | serializer-round-trip | round trip a nested specials | PASS | handled as expected | 2 |
+| 444 | serializer-round-trip | round trip a null | PASS | handled as expected | 2 |
+| 445 | serializer-round-trip | round trip a true | PASS | handled as expected | 1 |
+| 446 | serializer-round-trip | round trip a zero | PASS | handled as expected | 2 |
+| 447 | serializer-round-trip | round trip a negative | PASS | handled as expected | 2 |
+| 448 | serializer-round-trip | round trip a string with nulls | PASS | handled as expected | 2 |
+| 449 | serializer-round-trip | round trip a string with newlines | PASS | handled as expected | 2 |
+| 450 | serializer-round-trip | round trip a string with quotes | PASS | handled as expected | 1 |
+| 451 | serializer-round-trip | round trip a string with backslashes | PASS | handled as expected | 3 |
+| 452 | serializer-round-trip | round trip a string with emoji | PASS | handled as expected | 4 |
+| 453 | serializer-round-trip | round trip a marker-like object | PASS | handled as expected | 2 |
+| 454 | serializer-round-trip | round trip a marker-like nested | PASS | handled as expected | 2 |
+| 455 | batch-abuse | a full queue with a slow consumer | PASS | handled as expected | 9 |
+| 456 | batch-abuse | a write failure inside a batch | PASS | handled as expected | 104 |
+| 457 | batch-abuse | destroy while a batch is in flight | PASS | handled as expected | 1 |
+| 458 | batch-abuse | many flushes at once | PASS | handled as expected | 2 |
+| 459 | batch-abuse | queue size is reported while writing | PASS | handled as expected | 3 |
+| 460 | restore-surface | listBackups on an empty directory | PASS | handled as expected | 0 |
+| 461 | restore-surface | listBackups with a file that is not readable as a backup | PASS | handled as expected | 1 |
+| 462 | restore-surface | restore a backup with an entry whose key is at the limit | PASS | handled as expected | 3 |
+| 463 | restore-surface | restore a backup with a 257 character key | PASS | handled as expected | 0 |
+| 464 | restore-surface | backup into a directory created by the call | PASS | handled as expected | 3 |
+| 465 | restore-surface | backup overwrites an existing backup | PASS | handled as expected | 4 |
+| 466 | query-shapes | query a primitive, an object, an array and null | PASS | handled as expected | 4 |
+| 467 | query-shapes | a stored field named key | PASS | handled as expected | 3 |
+| 468 | query-shapes | sorting mixed types | PASS | handled as expected | 2 |
+| 469 | query-shapes | a limit larger than the result set | PASS | handled as expected | 2 |
+| 470 | query-shapes | an offset past the end | PASS | handled as expected | 2 |
+| 471 | query-shapes | count with a limit still counts every match | PASS | handled as expected | 3 |
+| 472 | query-shapes | first with a sort picks the smallest | PASS | handled as expected | 2 |
+| 473 | mixed-keys | store key "a" | PASS | handled as expected | 2 |
+| 474 | mixed-keys | store key "aaaaaaaaaaaaaaaaaaaaaaaaaaaaa | PASS | handled as expected | 2 |
+| 475 | mixed-keys | store key "aaaaaaaaaaaaaaaaaaaaaaaaaaaaa | PASS | handled as expected | 2 |
+| 476 | mixed-keys | store key "aaaaaaaaaaaaaaaaaaaaaaaaaaaaa | PASS | handled as expected | 1 |
+| 477 | mixed-keys | store key "0x00" | PASS | handled as expected | 3 |
+| 478 | mixed-keys | store key "0b1" | PASS | handled as expected | 1 |
+| 479 | mixed-keys | store key "1e10" | PASS | handled as expected | 2 |
+| 480 | mixed-keys | store key "-0" | PASS | handled as expected | 2 |
+| 481 | mixed-keys | store key "null" | PASS | handled as expected | 2 |
+| 482 | mixed-keys | store key "false" | PASS | handled as expected | 2 |
+| 483 | mixed-keys | store key "undefined" | PASS | handled as expected | 2 |
+| 484 | mixed-keys | store key "a b c" | PASS | handled as expected | 1 |
+| 485 | mixed-keys | store key "a  b" | PASS | handled as expected | 2 |
+| 486 | mixed-keys | store key " a" | PASS | handled as expected | 2 |
+| 487 | mixed-keys | store key "a " | PASS | handled as expected | 2 |
+| 488 | mixed-keys | store key "a\tb" | PASS | handled as expected | 0 |
+| 489 | mixed-keys | store key "a\nb" | PASS | handled as expected | 0 |
+| 490 | mixed-keys | store key "k:k:k:k:k:k:k:k:k:k:k:k:k:k:k | PASS | handled as expected | 2 |
+| 491 | mixed-keys | store key "::::::::::" | PASS | handled as expected | 2 |
+| 492 | mixed-keys | store key ".." | PASS | handled as expected | 1 |
+| 493 | mixed-keys | store key "./a" | PASS | handled as expected | 1 |
+| 494 | mixed-keys | store key "../a" | PASS | handled as expected | 0 |
+| 495 | mixed-keys | store key "a/../b" | PASS | handled as expected | 0 |
+| 496 | mixed-keys | keys that differ only by case | PASS | handled as expected | 2 |
+| 497 | mixed-keys | keys that differ only by normalisation | PASS | handled as expected | 2 |
+| 498 | mixed-keys | a key with a trailing space is distinct from one without | PASS | handled as expected | 2 |
+| 499 | mixed-keys | a very long value under a maximum length key | PASS | handled as expected | 2 |
+| 500 | mixed-keys | many keys sharing a prefix | PASS | handled as expected | 5 |
+| 501 | mixed-keys | delete every key one by one | PASS | handled as expected | 48 |
+| 502 | mixed-keys | clear twice in a row | PASS | handled as expected | 15 |
+| 503 | mixed-keys | clear on an empty database | PASS | handled as expected | 3 |
+| 504 | mixed-keys | clear on the JSON backend | PASS | handled as expected | 3 |
+| 505 | mixed-keys | alternating write and clear | PASS | handled as expected | 512 |
+| 506 | mixed-keys | a transaction that clears and rewrites | PASS | handled as expected | 3 |
+| 507 | mixed-keys | warmCache on a database with an invalid row | PASS | handled as expected | 3 |
+| 508 | mixed-keys | getAll on a database with an invalid row | PASS | handled as expected | 3 |
+| 509 | mixed-keys | a backup of a database with an invalid row | PASS | handled as expected | 4 |
+| 510 | mixed-keys | two databases in one process do not interfere | PASS | handled as expected | 4 |
+| 511 | mixed-keys | a JSON and a SQLite database in one process | PASS | handled as expected | 3 |

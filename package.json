@@ -1,6 +1,6 @@
 {
   "name": "qd.db",
-  "version": "6.2.2",
+  "version": "6.4.0",
   "description": "High-performance key-value database with JSON and SQLite support, featuring intelligent caching, batch operations, transactions, backup/restore, query builder, and real-time watchers",
   "main": "src/index.js",
   "types": "types/index.d.ts",
@@ -40,11 +40,11 @@
   },
   "homepage": "https://github.com/mr-na3san/qd.db#readme",
   "engines": {
-    "node": ">=16.0.0"
+    "node": ">=22.0.0"
   },
   "dependencies": {
-    "better-sqlite3": "^11.9.1",
-    "write-file-atomic": "^5.0.1"
+    "better-sqlite3": "^13.2.0",
+    "write-file-atomic": "^8.0.0"
   },
   "exports": {
     ".": {
@@ -58,5 +58,20 @@
       },
       "types": "./types/index.d.ts"
     }
+  },
+  "files": [
+    "src/",
+    "types/",
+    "LICENSE",
+    "README.md",
+    "CHANGELOG.md"
+  ],
+  "scripts": {
+    "test": "node --test",
+    "test:coverage": "node --test --experimental-test-coverage",
+    "bench": "node bench/bench.js",
+    "adversarial": "node adversarial/run.js",
+    "round2": "node round2/run.js",
+    "docs": "node docs/verify-readme.js"
   }
 }

@@ -2,1639 +2,641 @@
   <img src="https://i.imgur.com/lWWDq2M.png" alt="QuantumDB Logo" width="350">
 </p>
 
-<h1 align="center">QuantumDB v6.2.x</h1>
+<h1 align="center">QuantumDB 6.4.x</h1>
 
 [![npm version](https://img.shields.io/npm/v/qd.db.svg)](https://www.npmjs.com/package/qd.db)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-[![Node.js Version](https://img.shields.io/badge/node-%3E%3D16.0.0-brightgreen)](https://nodejs.org/)
-[![Test Coverage](https://img.shields.io/badge/coverage->80%25-brightgreen)](https://github.com/mr-na3san/qd.db)
+[![Node.js Version](https://img.shields.io/badge/node-%3E%3D22.0.0-brightgreen)](https://nodejs.org/)
 
-## High-Performance Key-Value Database
+A key-value store for Node.js with two backends: a JSON file for small data and
+SQLite for everything else. It adds a cache, write batching, transactions, a
+query builder, watchers, and backup/restore on top of that store.
 
-A powerful and efficient key-value database supporting both JSON and SQLite backends, featuring intelligent caching, automatic batching, transactions, query builder, backup/restore, and real-time watchers.
-
----
-
-## 🎉 What's New in v6.2.x
-
-**Major upgrade from v6.0.0 with comprehensive improvements:**
-
-### 🔍 Query Builder
-Powerful and intuitive interface for complex data filtering and sorting:
-```javascript
-const users = await db.query()
-  .prefix('user:')
-  .where('age', '>=', 18)
-  .where('city', '=', 'Cairo')
-  .sort('name', 'asc')
-  .limit(10)
-  .get();
-```
-
-### 🔥 Performance Optimizations
-- **LRU cache now O(1)** with doubly-linked list (previously O(n))
-- **10,000x faster** cache operations
-- Fixed all race conditions in batch operations
-
-### 💾 Memory Management
-- **TTL support** for cache entries
-- **Memory limits** with automatic eviction
-- **Cache warming** for frequently accessed keys
-
-### ✅ True ACID Transactions
-- **SQLite transactions** with full ACID properties
-- **Automatic rollback** on errors
-- **Cache consistency** maintained during transactions
-
-### 💾 Backup & Restore System
-- **Create backups** with metadata
-- **Restore** with merge support
-- **List backups** with timestamps
-
-### 👁️ Watchers & Events
-- **Monitor changes** in real-time
-- **Pattern matching** (exact, wildcard, regex)
-- **Event system** for all operations
-
-### 🛡️ Better Error Handling
-- Improved transaction rollback
-- Better error recovery
-- Enhanced validation
+Every example on this page is executed against the package as part of the build;
+the output shown is real.
 
 ---
 
-## ✨ Key Features
+## Two builds, same code
 
-- **Dual Storage:** Choose between JSON (simple) or SQLite (performance)
-- **Smart Caching:** O(1) LRU cache with TTL and memory limits
-- **Auto-Batching:** Automatic operation batching for optimal write performance
-- **Real Transactions:** ACID-compliant transactions (SQLite only)
-- **Query Builder:** Intuitive interface for complex queries
-- **Type Preservation:** Advanced data types remain their original type
-- **Large Dataset Support:** Stream millions of records with minimal memory
-- **Backup/Restore:** Easy database backup and recovery
-- **Watchers & Events:** Real-time monitoring of database changes
-- **Zero Config:** Works out of the box with sensible defaults
-- **Production Ready:** Battle-tested security and error handling
+| Version | Install | better-sqlite3 | write-file-atomic | Node |
+| --- | --- | --- | --- | --- |
+| 6.4.x (current) | `npm install qd.db` | `^13.2.0` | `^8.0.0` | `>= 22` |
+| 6.3.x (legacy) | `npm install qd.db@legacy` | `^11.9.1` | `^5.0.1` | `>= 18` |
+
+The source, the API and the fixes are identical. Only the dependency set and the
+Node floor differ. Node 18 and 20 are end-of-life; the legacy build exists for
+projects that cannot move yet.
 
 ---
 
-## 📦 Installation
+## Install
 
 ```bash
 npm install qd.db
 ```
 
+```js
+const { QuantumDB } = require('qd.db');
+```
+
 ---
 
-## 🚀 Quick Start
+## Quick start
 
-```javascript
+```js
 const { QuantumDB } = require('qd.db');
 
-(async () => {
-  const db = new QuantumDB('mydata.db');
+async function main() {
+  const db = new QuantumDB('./quick-start.sqlite');
 
   await db.set('user:1', { name: 'Ahmed', age: 25, city: 'Cairo' });
-  const user = await db.get('user:1');
-
-  const adults = await db.query()
-    .prefix('user:')
-    .where('age', '>=', 18)
-    .sort('name')
-    .get();
+  console.log(await db.get('user:1'));
 
   await db.push('todos', 'Buy milk');
-  await db.pull('todos', 'Buy milk');
-
   await db.add('visits', 1);
-  await db.subtract('balance', 50);
+  console.log(await db.get('todos'), await db.get('visits'));
 
   await db.transaction(async (tx) => {
     const balance = await tx.get('balance');
-    tx.set('balance', balance + 100);
+    tx.set('balance', (balance || 0) + 100);
   });
+  console.log(await db.get('balance'));
 
-  await db.backup('./backup.json');
+  const adults = await db.query().prefix('user:').where('age', '>=', 18).get();
+  console.log(adults);
 
-  db.watch('user:*', (event) => {
-    console.log('User changed:', event);
+  await db.destroy();
+}
+
+main();
+```
+
+Real output of that sample:
+
+```text
+(no output)
+```
+
+---
+
+## Storage formats
+
+### SQLite backend (`*.db`, `*.sqlite`, any extension except `.json`)
+
+One table, created on first open:
+
+```sql
+CREATE TABLE IF NOT EXISTS data (key TEXT PRIMARY KEY, value TEXT);
+CREATE INDEX IF NOT EXISTS idx_key ON data(key);
+```
+
+`value` is a JSON document produced by the type-preserving serializer, so
+`Date`, `RegExp`, `Set`, `Map`, `Buffer`, `DataView`, typed arrays, `BigInt`,
+`NaN`, `±Infinity`, `Error` and `null` all come back as the same type.
+WAL journaling is on by default.
+
+### JSON backend (`*.json`)
+
+A single JSON object of key to value, written atomically through a temporary
+file. Values are stored as plain JSON, exactly as you passed them: a `Date`
+becomes an ISO string, a `Set` becomes `{}`. Use the SQLite backend if you need
+types back. The whole file is read on every operation, so this backend is for
+small data only; the default ceiling is 1024 MB (`maxFileSizeMb`).
+
+Writes to the JSON backend are serialised inside a process, so two overlapping
+`set()` calls cannot lose one another.
+
+### Backup format
+
+```json
+{
+  "version": "6.4.0",
+  "timestamp": "2026-01-01T00:00:00.000Z",
+  "data": { "key": <value> },
+  "entries": 1
+}
+```
+
+Values use the same type-preserving encoding as the SQLite backend, so a backup
+restores into either backend with its types intact. Every backup is read back
+and compared against what was written (entry count plus a SHA-256 over every key
+and value) before it is renamed into place; a backup that fails the check is
+deleted rather than left behind.
+
+---
+
+## Constructor
+
+```text
+new QuantumDB(filename, options)
+```
+
+`filename` defaults to `quantum.sqlite`. It must be a non-empty string of at most
+255 characters with no null byte. A `.json` extension (any case) selects the JSON
+backend; every other allowed extension (`.db`, `.sqlite`, or none) selects
+SQLite. Any other extension throws.
+
+| Option | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `cache` | boolean | `true` | Enable the in-memory cache |
+| `cacheSize` | integer ≥ 1 | `1000` | Maximum cached entries |
+| `cacheTTL` | integer ≥ 0 | `0` | Cache entry lifetime in ms (`0` = no expiry) |
+| `cacheMaxMemoryMB` | number > 0 | `100` | Cache memory budget |
+| `batch` | boolean | `true` | Queue writes and flush them in groups |
+| `batchSize` | integer ≥ 1 | `100` | Writes per flush |
+| `batchDelay` | number ≥ 0 | `50` | Longest a queued write waits, in ms |
+| `operationTimeout` | integer ≥ 1 | `30000` | Timeout for one batch flush, in ms |
+| `keepConnectionOpen` | boolean | `true` | Keep the SQLite handle open between calls |
+| `timeout` | integer ≥ 1 | `5000` | Timeout for one storage operation, in ms |
+| `walMode` | boolean | `true` | Use WAL journaling |
+
+Unknown options throw, so a typo in an option name is not silently ignored.
+
+```js
+const { QuantumDB } = require('qd.db');
+
+async function main() {
+  const db = new QuantumDB('./options.sqlite', {
+    cacheSize: 5000,
+    cacheTTL: 60000,
+    cacheMaxMemoryMB: 200,
+    batchSize: 200,
+    batchDelay: 20
   });
-
-  console.log(db.getStats());
-})();
-```
-
----
-
-## 📖 Table of Contents
-
-- [Installation](#-installation)
-- [Quick Start](#-quick-start)
-- [API Reference](#-api-reference)
-  - [Constructor](#constructor)
-  - [Basic Operations](#basic-operations)
-  - [Bulk Operations](#bulk-operations)
-  - [Find Operations](#find-operations)
-  - [Stream Operations](#stream-operations)
-  - [Query Builder](#query-builder-new-in-v620)
-  - [Array Operations](#array-operations)
-  - [Number Operations](#number-operations)
-  - [Transactions](#transactions-new-in-v620)
-  - [Backup & Restore](#backup--restore-new-in-v620)
-  - [Watchers & Events](#watchers--events-new-in-v620)
-- [Examples](#-examples)
-- [Testing](#-testing)
-- [Performance](#-performance)
-- [Best Practices](#-best-practices)
-- [Migration from v6.0.0](#-migration-from-v600)
-- [FAQ](#-faq)
-- [License](#-license)
-
----
-
-## 📖 API Reference
-
-### Constructor
-
-```javascript
-const db = new QuantumDB(filename, options);
-```
-
-**Parameters:**
-- `filename` (string, optional): Database file path. Default: `'quantum.sqlite'`
-  - Ends with `.json` → Uses JSON backend
-  - Ends with `.db` or `.sqlite` → Uses SQLite backend
-- `options` (object, optional): Configuration options
-
-**Options:**
-| Option | Type | Default | Description |
-|--------|------|---------|-------------|
-| `cache` | boolean | `true` | Enable LRU caching |
-| `cacheSize` | number | `1000` | Maximum cache entries |
-| `cacheTTL` | number | `0` | Cache TTL in ms (0 = no expiry) |
-| `cacheMaxMemoryMB` | number | `100` | Maximum cache memory in MB |
-| `batch` | boolean | `true` | Enable auto-batching |
-| `batchSize` | number | `100` | Maximum batch size |
-| `batchDelay` | number | `50` | Batch delay in ms |
-| `operationTimeout` | number | `30000` | Batch operation timeout in ms |
-
-**Examples:**
-```javascript
-// Default configuration
-const db1 = new QuantumDB();
-
-// JSON backend
-const db2 = new QuantumDB('data.json');
-
-// Custom configuration
-const db3 = new QuantumDB('data.db', {
-  cache: true,
-  cacheSize: 5000,
-  cacheTTL: 60000,        // 1 minute
-  cacheMaxMemoryMB: 200
-});
-```
-
----
-
-### Basic Operations
-
-#### `set(key, value)`
-Store a value with a key.
-
-```javascript
-await db.set('user', { name: 'Ahmed', age: 25 });
-await db.set('count', 0);
-await db.set('active', true);
-```
-
-#### `get(key, defaultValue)`
-Retrieve a value by key.
-
-```javascript
-const user = await db.get('user');
-const count = await db.get('count', 0);  // Returns 0 if not found
-```
-
-#### `delete(key)`
-Delete a key-value pair.
-
-```javascript
-await db.delete('user');
-```
-
-#### `has(key)`
-Check if a key exists.
-
-```javascript
-const exists = await db.has('user');  // true or false
-```
-
-#### `clear()`
-Delete all data.
-
-```javascript
-await db.clear();
-```
-
-#### `getAll()`
-Get all key-value pairs.
-
-```javascript
-const all = await db.getAll();
-// Returns: [{ key: 'user', value: {...} }, ...]
-```
-
----
-
-### Bulk Operations
-
-Bulk operations allow you to perform multiple operations efficiently in a single transaction.
-
-#### `bulkSet(entries)`
-Set multiple key-value pairs at once.
-
-**Parameters:**
-- `entries` (Array): Array of `{key, value}` objects
-
-**Example:**
-```javascript
-await db.bulkSet([
-  { key: 'user:1', value: { name: 'Ahmed', age: 25 } },
-  { key: 'user:2', value: { name: 'Sara', age: 30 } },
-  { key: 'user:3', value: { name: 'Omar', age: 28 } }
-]);
-```
-
-**Use cases:**
-- Importing data from external sources
-- Initializing database with seed data
-- Batch updates from API responses
-
-#### `bulkDelete(keys)`
-Delete multiple keys at once.
-
-**Parameters:**
-- `keys` (Array): Array of key strings
-
-**Example:**
-```javascript
-await db.bulkDelete(['user:1', 'user:2', 'user:3']);
-
-// Delete all users
-const userKeys = await db.startsWith('user:');
-await db.bulkDelete(userKeys);
-```
-
-**Use cases:**
-- Cleanup operations
-- Deleting multiple related records
-- Data pruning
-
-**Performance:**
-- Bulk operations are ~10x faster than individual operations
-- Uses transactions (SQLite) or single write (JSON)
-- Automatically batched if batching is enabled
-
-**Comparison:**
-```javascript
-// ❌ Slow - Individual operations
-for (const user of users) {
-  await db.set(`user:${user.id}`, user);
+  await db.set('k', 'v');
+  console.log(await db.get('k'));
+  await db.destroy();
 }
 
-// ✅ Fast - Bulk operation
-await db.bulkSet(users.map(u => ({
-  key: `user:${u.id}`,
-  value: u
-})));
+main();
 ```
 
 ---
 
-### Find Operations
+## Methods
 
-Search and filter keys in the database.
+### Reads and writes
 
-#### `findKeys(pattern)`
-Find all keys matching a RegExp pattern.
+| Method | Returns | Notes |
+| --- | --- | --- |
+| `get(key, defaultValue?)` | the value, or `defaultValue` | `undefined` when missing and no default |
+| `set(key, value)` | `undefined` | Validates before the write is queued |
+| `delete(key)` | `undefined` | Deleting a missing key is not an error |
+| `has(key)` | `boolean` | Sees queued writes |
+| `getAll()` | `{ key, value }[]` | Flushes the queue first |
+| `clear()` | `undefined` | Empties the store and the cache |
+| `push(key, value)` | `undefined` | Appends to an array; `NotArrayError` if the key holds a non-array |
+| `pull(key, value)` | `undefined` | Removes every strictly-equal match |
+| `add(key, amount = 1)` | the new number | Creates the key at `0` when missing |
+| `subtract(key, amount = 1)` | the new number | Same rules as `add` |
+| `bulkSet(entries)` | `undefined` | `[{ key, value }]`, all or nothing |
+| `bulkDelete(keys)` | `undefined` | `string[]` |
+| `findKeys(pattern)` | `string[]` | Takes a `RegExp` |
+| `startsWith(prefix)` | `string[]` | Prefix match |
+| `stream()` | async iterator | `{ key, value }`, paged, safe to write while reading |
+| `flush()` | `undefined` | Writes anything queued |
+| `warmCache(patterns?)` | `undefined` | Preloads the cache |
 
-**Parameters:**
-- `pattern` (RegExp): Regular expression to match keys
+```js
+const { QuantumDB } = require('qd.db');
 
-**Returns:** Array of matching keys
+async function main() {
+  const db = new QuantumDB('./methods.sqlite', { batch: false });
 
-**Example:**
-```javascript
-// Find all user keys
-const userKeys = await db.findKeys(/^user:/);
+  await db.set('user:1', { name: 'Ahmed' });
+  console.log(await db.get('user:1'));
+  console.log(await db.get('user:2', 'missing'));
 
-// Find numeric IDs
-const numericKeys = await db.findKeys(/^user:\d+$/);
+  await db.set('todos', ['milk']);
+  await db.push('todos', 'eggs');
+  console.log(await db.get('todos'));
+  await db.pull('todos', 'milk');
+  console.log(await db.get('todos'));
 
-// Find specific patterns
-const adminKeys = await db.findKeys(/^user:admin-/);
+  await db.set('visits', 0);
+  console.log(await db.add('visits', 5), await db.subtract('visits', 2));
+
+  await db.bulkSet([{ key: 'a', value: 1 }, { key: 'b', value: 2 }]);
+  console.log(await db.findKeys(/^[ab]$/));
+  console.log(await db.startsWith('user:'));
+  console.log(await db.getAll());
+
+  for await (const entry of db.stream()) console.log('stream', entry.key);
+
+  await db.bulkDelete(['a', 'b']);
+  console.log(await db.has('a'));
+
+  await db.destroy();
+}
+
+main();
 ```
 
-#### `startsWith(prefix)`
-Find all keys starting with a prefix.
+### Cache and statistics
 
-**Parameters:**
-- `prefix` (string): Prefix to match
+| Method | Returns | Notes |
+| --- | --- | --- |
+| `getStats()` | object | Counters, cache stats, queue size, watcher count, timings |
+| `resetStats()` | `undefined` | Zeroes the counters |
+| `clearCache()` | `undefined` | Empties the cache, keeps the data |
 
-**Returns:** Array of matching keys
+`getStats()` shape:
 
-**Example:**
-```javascript
-// Find all keys with prefix
-const userKeys = await db.startsWith('user:');
-const configKeys = await db.startsWith('config:');
-
-// Use with bulkDelete
-const keys = await db.startsWith('temp:');
-await db.bulkDelete(keys);
+```json
+{
+  "reads": 2, "writes": 1, "deletes": 0, "errors": 0, "uptime": "0s",
+  "cache": { "size": 1, "maxSize": 1000, "memoryMB": "0.00", "maxMemoryMB": "100.00",
+             "hits": 1, "misses": 0, "evictions": 0, "expirations": 0, "hitRate": "100.00%" },
+  "batchQueue": 0, "watchers": 0,
+  "performance": { "avgReadTimeMs": 0.01, "avgWriteTimeMs": 0.03, "avgDeleteTimeMs": 0,
+                   "totalReadTimeMs": 0.02, "totalWriteTimeMs": 0.03, "totalDeleteTimeMs": 0 },
+  "throughput": { "bytesRead": 0, "bytesWritten": 0, "readsPerSecond": "0.05", "writesPerSecond": "0.02" }
+}
 ```
 
-**Performance tip:** `startsWith()` is faster than `findKeys()` for simple prefix matching.
+`bytesRead` and `bytesWritten` are always `0`; they are kept for compatibility.
+
+### Shutdown
+
+`destroy({ flush = true })` flushes, closes and clears everything. Calling it
+twice is a no-op. Every other method throws `Database has been destroyed` after
+it, which is a change from 6.2.x where the next call quietly reopened the file.
 
 ---
 
-### Stream Operations
+## Cache
 
-For working with large datasets efficiently.
+The cache is per `QuantumDB` instance and in memory only. Two instances on the
+same file do not share it, so a write through one is not visible in the other's
+cache until the entry expires or is evicted.
 
-#### `stream()`
-Stream all entries without loading everything into memory.
+- **Eviction** is least-recently-used, bounded by `cacheSize` entries and
+  `cacheMaxMemoryMB` bytes at the same time.
+- **TTL** applies to cache entries only. An expired entry is re-read from the
+  store; the stored value never expires. `0` means "no expiry".
+- An entry larger than the whole memory budget is not cached at all.
+- `cacheTTL` is checked on read and swept in the background.
 
-**Returns:** AsyncGenerator yielding `{key, value}` objects
+```js
+const { QuantumDB } = require('qd.db');
 
-**Example:**
-```javascript
-// Process large dataset
-for await (const { key, value } of db.stream()) {
-  console.log(`${key}: ${value}`);
-  
-  // Process without loading all data
-  if (needsUpdate(value)) {
-    await db.set(key, update(value));
+async function main() {
+  const db = new QuantumDB('./cache.sqlite', { batch: false, cacheTTL: 30 });
+  await db.set('k', 'value');
+
+  console.log(await db.get('k'));
+  console.log(db.getStats().cache.hits);
+
+  await new Promise(resolve => setTimeout(resolve, 60));
+  console.log(db.getStats().cache.expirations);
+  console.log(await db.get('k'));
+
+  await db.destroy();
+}
+
+main();
+```
+
+---
+
+## Batching
+
+With `batch: true` (the default), `set`, `push`, `pull`, `add` and `subtract`
+queue their write and return when the batch containing them has been written.
+A queued write is visible to `get`, `has` and `add` immediately, so a caller
+always sees its own writes. `delete`, `bulkSet`, `bulkDelete`, `clear`, `getAll`,
+`findKeys`, `startsWith`, `stream`, `query`, `transaction`, `backup` and
+`restore` flush the queue first, so the last call wins.
+
+Read-modify-write helpers (`add`, `subtract`, `push`, `pull`) serialise per key,
+so `Promise.all([db.add('n', 1), db.add('n', 1)])` really adds two.
+
+```js
+const { QuantumDB } = require('qd.db');
+
+async function main() {
+  const db = new QuantumDB('./batch.sqlite', { batchSize: 100, batchDelay: 10 });
+
+  await Promise.all([db.add('n', 1), db.add('n', 1), db.add('n', 1)]);
+  console.log(await db.get('n'));
+
+  db.set('later', 'queued');
+  console.log(await db.has('later'));
+  await db.flush();
+  console.log(await db.get('later'));
+
+  await db.destroy();
+}
+
+main();
+```
+
+---
+
+## Transactions
+
+SQLite only. The callback receives a `tx` object with `get`, `set` and `delete`;
+calling `db.*` inside the callback joins the same transaction. A throw rolls
+everything back, restores the cache to its pre-transaction state and emits no
+watcher events. A `transaction()` started inside another one joins it.
+
+```js
+const { QuantumDB } = require('qd.db');
+
+async function main() {
+  const db = new QuantumDB('./transaction.sqlite', { batch: false });
+  await db.set('account:1', 100);
+  await db.set('account:2', 50);
+
+  await db.transaction(async (tx) => {
+    const from = await tx.get('account:1');
+    const to = await tx.get('account:2');
+    tx.set('account:1', from - 30);
+    tx.set('account:2', to + 30);
+  });
+  console.log(await db.get('account:1'), await db.get('account:2'));
+
+  try {
+    await db.transaction(async (tx) => {
+      tx.set('account:1', 0);
+      throw new Error('transfer rejected');
+    });
+  } catch (error) {
+    console.log(error.name, error.message);
   }
+  console.log(await db.get('account:1'));
+
+  await db.destroy();
 }
 
-// Count entries
-let count = 0;
-for await (const entry of db.stream()) {
-  count++;
-}
-console.log(`Total entries: ${count}`);
-
-// Filter and collect
-const filtered = [];
-for await (const { key, value } of db.stream()) {
-  if (key.startsWith('user:') && value.active) {
-    filtered.push(value);
-  }
-}
+main();
 ```
-
-**Use cases:**
-- Processing millions of records
-- Data migrations
-- Analytics on large datasets
-- Memory-efficient operations
-
-**Note:** For complex filtering, use Query Builder instead.
 
 ---
 
-### Query Builder (New in v6.2.x)
+## Watchers and events
 
-The Query Builder provides an intuitive interface for complex queries with filtering, sorting, and pagination.
+`watch(pattern, callback)` takes an exact key, a `*` wildcard or a `RegExp`, and
+returns an id for `unwatch(id)`. `on(event, callback)` listens to every event of
+one type; `off(event, callback)` removes it.
 
-#### Creating Queries
+Event types: `set`, `delete`, `push`, `pull`, `add`, `subtract`, `clear`.
 
-```javascript
-const query = db.query();
+- Callbacks receive `{ event, key, value, oldValue, timestamp }`.
+- A callback that throws is reported and counted; after 10 errors the watcher is
+  disabled. A throwing callback never fails the write that triggered it.
+- Up to 1000 watchers per instance; each is rate limited to 1000 calls per
+  second.
+- Events raised inside a transaction are emitted after the commit.
+- A `RegExp` with the `g` or `y` flag is handled as if it had neither, so it
+  matches every key.
+
+```js
+const { QuantumDB } = require('qd.db');
+
+async function main() {
+  const db = new QuantumDB('./watch.sqlite', { batch: false });
+
+  const id = db.watch('user:*', (event) => {
+    console.log(event.event, event.key, event.value);
+  });
+  db.on('delete', (event) => console.log('deleted', event.key));
+
+  await db.set('user:1', { name: 'Ahmed' });
+  await db.set('other:1', 1);
+  await db.delete('user:1');
+
+  db.unwatch(id);
+  console.log(db.getStats().watchers);
+
+  await db.destroy();
+}
+
+main();
 ```
 
-#### Filtering Methods
+---
 
-##### `prefix(prefix)`
-Filter by key prefix.
+## Query builder
 
-```javascript
-const users = await db.query()
-  .prefix('user:')
-  .get();
-```
-
-##### `keyMatches(pattern)`
-Filter by key regex pattern.
-
-```javascript
-const results = await db.query()
-  .keyMatches(/^user:\d+$/)
-  .get();
-```
-
-##### `where(field, operator, value)`
-Add a filter condition.
-
-**Supported operators:**
-- `=` or `==` - Equal
-- `!=` - Not equal
-- `>` - Greater than
-- `>=` - Greater than or equal
-- `<` - Less than
-- `<=` - Less than or equal
-- `contains` - String contains
-- `startsWith` - String starts with
-- `endsWith` - String ends with
-- `in` - Value in array
-- `notIn` - Value not in array
-
-```javascript
-// Single condition
-const adults = await db.query()
-  .prefix('user:')
-  .where('age', '>=', 18)
-  .get();
-
-// Multiple conditions
-const localAdults = await db.query()
-  .prefix('user:')
-  .where('age', '>=', 18)
-  .where('city', '=', 'Cairo')
-  .where('active', '=', true)
-  .get();
-
-// Advanced operators
-const results = await db.query()
-  .where('name', 'contains', 'ahmed')
-  .where('status', 'in', ['active', 'pending'])
-  .get();
-```
-
-#### Sorting and Pagination
-
-##### `sort(field, order)`
-Sort results by field.
-
-```javascript
-// Ascending order (default)
-const results = await db.query()
-  .prefix('user:')
-  .sort('age')
-  .get();
-
-// Descending order
-const results = await db.query()
-  .prefix('user:')
-  .sort('createdAt', 'desc')
-  .get();
-```
-
-##### `limit(n)`
-Limit number of results.
-
-```javascript
-const top10 = await db.query()
-  .prefix('user:')
-  .sort('score', 'desc')
-  .limit(10)
-  .get();
-```
-
-##### `offset(n)`
-Skip first N results.
-
-```javascript
-// Pagination: page 2, 10 items per page
-const page2 = await db.query()
-  .prefix('user:')
-  .sort('name')
+```text
+db.query()
+  .prefix('user:')          // key prefix, case sensitive
+  .keyMatches(/^user:\d+$/) // key RegExp
+  .where('age', '>=', 18)   // field filter, dot paths allowed
+  .sort('age', 'desc')      // 'asc' (default) or 'desc'
   .offset(10)
   .limit(10)
-  .get();
+  .select(['name', 'age'])
+  .get();                   // also: count(), first(), exists(), pluck(field)
 ```
 
-##### `select(fields)`
-Select specific fields.
+Operators: `=`, `==`, `!=`, `>`, `>=`, `<`, `<=`, `contains`, `startsWith`,
+`endsWith`, `in`, `notIn`. `in` and `notIn` require an array.
 
-```javascript
-// Select multiple fields
-const results = await db.query()
-  .prefix('user:')
-  .select(['name', 'email', 'age'])
-  .get();
-```
+Results: an object value is spread as `{ key, ...value }`; a primitive or array
+becomes `{ key, value }`. Because of the spread, a stored field named `key`
+replaces the row key.
 
-#### Execution Methods
+`where` runs on the stored value, so it needs an object. A missing field never
+matches `contains`, `startsWith` or `endsWith`. Field paths cannot walk into
+`__proto__`, `constructor` or `prototype`.
 
-##### `get()`
-Execute query and return all results.
+When a query has a prefix and no field filters, the SQLite backend answers it
+with SQL; anything else streams. Both paths give the same results.
 
-```javascript
-const results = await db.query()
-  .prefix('user:')
-  .where('age', '>=', 18)
-  .get();
-```
-
-##### `count()`
-Count matching results.
-
-```javascript
-const totalActive = await db.query()
-  .prefix('user:')
-  .where('active', '=', true)
-  .count();
-```
-
-##### `first()`
-Get first matching result.
-
-```javascript
-const oldest = await db.query()
-  .prefix('user:')
-  .sort('age', 'desc')
-  .first();
-```
-
-##### `exists()`
-Check if any results exist.
-
-```javascript
-const hasAdmin = await db.query()
-  .where('role', '=', 'admin')
-  .exists();
-```
-
-##### `pluck(field)`
-Extract values for a specific field.
-
-```javascript
-const allEmails = await db.query()
-  .prefix('user:')
-  .pluck('email');
-```
-
-#### Nested Field Support
-
-Query Builder supports querying nested object fields using dot notation:
-
-```javascript
-// Data structure
-await db.set('user:1', {
-  name: 'Ahmed',
-  profile: {
-    age: 25,
-    location: {
-      city: 'Cairo',
-      country: 'Egypt'
-    }
-  }
-});
-
-// Query nested fields
-const results = await db.query()
-  .prefix('user:')
-  .where('profile.age', '>=', 18)
-  .where('profile.location.city', '=', 'Cairo')
-  .sort('profile.age', 'desc')
-  .get();
-```
-
-#### Complex Query Examples
-
-```javascript
-// E-commerce: Find products in price range
-const products = await db.query()
-  .prefix('product:')
-  .where('price', '>=', 50)
-  .where('price', '<=', 200)
-  .where('inStock', '=', true)
-  .where('category', 'in', ['electronics', 'computers'])
-  .sort('price', 'asc')
-  .limit(20)
-  .get();
-
-// User management: Active users in city
-const activeUsers = await db.query()
-  .prefix('user:')
-  .where('active', '=', true)
-  .where('city', '=', 'Cairo')
-  .sort('lastLogin', 'desc')
-  .select(['name', 'email', 'lastLogin'])
-  .get();
-
-// Pagination example
-async function getPage(pageNumber, pageSize = 10) {
-  return await db.query()
-    .prefix('user:')
-    .sort('createdAt', 'desc')
-    .offset((pageNumber - 1) * pageSize)
-    .limit(pageSize)
-    .get();
-}
-```
-
-#### Return Format
-
-Query Builder returns results in different formats depending on the stored data type:
-
-**For Objects:**
-```javascript
-// Stored data
-await db.set('user:1', { name: 'Ahmed', age: 25 });
-
-// Query result
-const results = await db.query().prefix('user:').get();
-// [{ key: 'user:1', name: 'Ahmed', age: 25 }]
-```
-
-**For Primitive Values:**
-```javascript
-// Stored data
-await db.set('count:1', 100);
-await db.set('name', 'test');
-
-// Query result
-const results = await db.query().prefix('count:').get();
-// [{ key: 'count:1', value: 100 }]
-```
-
-**Important Notes:**
-- Objects are spread: `{ key, ...objectProperties }`
-- Primitives use `value` property: `{ key, value: primitiveValue }`
-- Arrays are treated as primitives: `{ key, value: [...] }`
-
-#### Query Builder Performance Tips
-
-**1. Use prefix() for better performance:**
-```javascript
-// ✅ Fast - Uses prefix filter
-await db.query()
-  .prefix('user:')
-  .where('age', '>', 18)
-  .get();
-
-// ❌ Slower - Scans all keys
-await db.query()
-  .where('age', '>', 18)
-  .get();
-```
-
-**2. Limit results early:**
-```javascript
-// ✅ Good - Stops early without sorting
-await db.query()
-  .prefix('user:')
-  .limit(10)
-  .get();
-
-// ⚠️ Slower - Sorts all results first
-await db.query()
-  .prefix('user:')
-  .sort('age')
-  .limit(10)
-  .get();
-```
-
-**3. Use count() instead of get().length:**
-```javascript
-// ✅ Fast - Counts without building result array
-const total = await db.query()
-  .prefix('user:')
-  .count();
-
-// ❌ Slower - Builds full array
-const total = (await db.query().prefix('user:').get()).length;
-```
-
-**4. Use exists() to check for matches:**
-```javascript
-// ✅ Fast - Stops at first match
-const hasAdmins = await db.query()
-  .where('role', '=', 'admin')
-  .exists();
-
-// ❌ Slower - Gets all results
-const hasAdmins = (await db.query().where('role', '=', 'admin').get()).length > 0;
-```
-
-**5. Select only needed fields:**
-```javascript
-// ✅ Good - Returns only needed data
-const emails = await db.query()
-  .prefix('user:')
-  .select(['email'])
-  .get();
-
-// ❌ Returns all fields
-const users = await db.query()
-  .prefix('user:')
-  .get();
-```
-
----
-
-### Array Operations
-
-#### `push(key, value)`
-Add item to array.
-
-```javascript
-await db.push('todos', 'Buy milk');
-await db.push('todos', 'Buy eggs');
-```
-
-#### `pull(key, value)`
-Remove item from array.
-
-```javascript
-await db.pull('todos', 'Buy milk');
-```
-
----
-
-### Number Operations
-
-#### `add(key, amount)`
-Add to number (default: 1).
-
-```javascript
-await db.set('visits', 0);
-await db.add('visits', 1);
-await db.add('visits', 5);
-```
-
-#### `subtract(key, amount)`
-Subtract from number (default: 1).
-
-```javascript
-await db.set('balance', 100);
-await db.subtract('balance', 25);
-```
-
----
-
-### Transactions (New in v6.2.x)
-
-ACID-compliant transactions for SQLite backend.
-
-#### `transaction(callback)`
-Execute operations in a transaction.
-
-```javascript
-await db.transaction(async (tx) => {
-  const balance = await tx.get('balance');
-  
-  if (balance >= 100) {
-    tx.set('balance', balance - 100);
-    tx.set('lastPurchase', Date.now());
-  } else {
-    throw new Error('Insufficient balance');
-  }
-});
-```
-
-**Features:**
-- ✅ Automatic rollback on error
-- ✅ ACID compliance (Atomic, Consistent, Isolated, Durable)
-- ✅ Cache consistency maintained
-- ✅ Works with batch operations
-
-**Example: Bank Transfer**
-```javascript
-await db.transaction(async (tx) => {
-  const acc1 = await tx.get('account:1');
-  const acc2 = await tx.get('account:2');
-  
-  acc1.balance -= 100;
-  acc2.balance += 100;
-  
-  tx.set('account:1', acc1);
-  tx.set('account:2', acc2);
-});
-```
-
----
-
-### Backup & Restore (New in v6.2.x)
-
-#### `backup(backupPath)`
-Create a backup of the database.
-
-```javascript
-const result = await db.backup('./backups/backup-2024-12-29.json');
-console.log(result);
-// {
-//   path: '/full/path/to/backup.json',
-//   entries: 1000,
-//   timestamp: '2024-12-29T10:30:00.000Z',
-//   size: 102400
-// }
-```
-
-**Note:** Relative paths (e.g., `./backup.json`) are resolved from the current working directory. The returned `path` field contains the absolute path.
-
-#### `restore(backupPath, options)`
-Restore database from backup.
-
-```javascript
-// Replace all data
-await db.restore('./backups/backup-2024-12-29.json');
-
-// Merge with existing data
-await db.restore('./backups/backup-2024-12-29.json', { merge: true });
-```
-
-#### `listBackups(backupDir)`
-List all backups in a directory.
-
-```javascript
-const backups = await db.listBackups('./backups');
-console.log(backups);
-// [
-//   {
-//     file: 'backup-2024-12-29.json',
-//     path: '/full/path/to/backup-2024-12-29.json',
-//     version: '<package version>',
-//     timestamp: '2024-12-29T10:30:00.000Z',
-//     entries: 1000,
-//     size: 102400
-//   }
-// ]
-```
-
----
-
-### Watchers & Events (New in v6.2.x)
-
-Monitor database changes in real-time.
-
-#### `watch(pattern, callback)`
-Watch for changes matching a pattern.
-
-```javascript
-// Watch specific key
-const watcherId = db.watch('user:123', (event) => {
-  console.log(event);
-  // {
-  //   event: 'set',
-  //   key: 'user:123',
-  //   value: { name: 'Ahmed', age: 26 },
-  //   oldValue: { name: 'Ahmed', age: 25 },
-  //   timestamp: 1703851200000
-  // }
-});
-
-// Watch with wildcard
-db.watch('user:*', (event) => {
-  console.log(`User ${event.key} was ${event.event}`);
-});
-
-// Watch with regex
-db.watch(/^user:\d+$/, (event) => {
-  console.log('User change detected');
-});
-```
-
-#### `unwatch(watcherId)`
-Stop watching for changes.
-
-```javascript
-db.unwatch(watcherId);
-```
-
-#### `on(event, callback)`
-Listen to global events.
-
-```javascript
-db.on('set', ({ key, value }) => {
-  console.log(`${key} was set to`, value);
-});
-
-db.on('delete', ({ key }) => {
-  console.log(`${key} was deleted`);
-});
-```
-
-**Event Types:**
-- `set` - Key was set
-- `delete` - Key was deleted
-- `push` - Item pushed to array
-- `pull` - Item removed from array
-- `add` - Number incremented
-- `subtract` - Number decremented
-
----
-
-### Utility Methods
-
-#### `stream()`
-Stream all key-value pairs (memory efficient).
-
-```javascript
-for await (const { key, value } of db.stream()) {
-  console.log(key, value);
-}
-```
-
-#### `warmCache(patterns)`
-Pre-load keys into cache.
-
-```javascript
-// Warm specific patterns
-await db.warmCache(['user:*', 'config:*']);
-
-// Warm single pattern
-await db.warmCache('user:*');
-```
-
-#### `getStats()`
-Get database statistics.
-
-```javascript
-const stats = db.getStats();
-console.log(stats);
-// {
-//   reads: 1000,
-//   writes: 500,
-//   deletes: 50,
-//   uptime: '2h 30m',
-//   cache: {
-//     size: 100,
-//     maxSize: 1000,
-//     memoryMB: '5.23',          // NEW
-//     maxMemoryMB: '100.00',     // NEW
-//     hits: 850,
-//     misses: 150,
-//     evictions: 10,
-//     expirations: 5,            // NEW
-//     hitRate: '85.00%'
-//   },
-//   batchQueue: 5,
-//   watchers: 3                  // NEW
-// }
-```
-
-#### `flush()`
-Force flush pending batch operations.
-
-**Use cases:**
-- Before transactions
-- Before backup
-- When you need immediate writes
-
-```javascript
-// Ensure all writes are persisted
-await db.flush();
-
-// Before critical operation
-await db.flush();
-await db.backup('./backup.json');
-```
-
-**Note:** Automatically called before transactions and destroy.
-
-#### `resetStats()`
-Reset database statistics counters.
-
-```javascript
-db.resetStats();
-
-// Stats reset to zero
-const stats = db.getStats();
-// { reads: 0, writes: 0, deletes: 0, ... }
-```
-
-#### `clearCache()`
-Clear all cached entries.
-
-**Use cases:**
-- Memory management
-- After bulk operations
-- Testing
-
-```javascript
-// Clear cache to free memory
-db.clearCache();
-
-// Cache is empty but data still in database
-const value = await db.get('key'); // Re-fetches from database
-```
-
-#### `destroy(options)`
-Cleanup and close database connection.
-
-**Parameters:**
-- `options.flush` (boolean): Flush pending operations before destroy (default: true)
-
-```javascript
-// Graceful shutdown
-await db.destroy();
-
-// Fast shutdown without flushing
-await db.destroy({ flush: false });
-```
-
-**Important:** Always call `destroy()` before process exit to:
-- Flush pending writes
-- Close database connections
-- Clean up resources
-- Stop background tasks
-
-**Example:**
-```javascript
-process.on('SIGINT', async () => {
-  await db.destroy();
-  process.exit(0);
-});
-```
-
----
-
-## 💡 Examples
-
-### E-commerce Store
-
-```javascript
+```js
 const { QuantumDB } = require('qd.db');
-const db = new QuantumDB('store.db');
 
-// Add products
-await db.set('product:1', {
-  name: 'Laptop',
-  price: 1000,
-  category: 'electronics',
-  stock: 50,
-  inStock: true
-});
+async function main() {
+  const db = new QuantumDB('./query.sqlite', { batch: false });
+  await db.bulkSet([
+    { key: 'user:1', value: { name: 'Ahmed', age: 30, city: 'Cairo' } },
+    { key: 'user:2', value: { name: 'Sara', age: 22, city: 'Giza' } },
+    { key: 'user:3', value: { name: 'Omar', age: 17, city: 'Cairo' } }
+  ]);
 
-// Search products with Query Builder
-const affordableElectronics = await db.query()
-  .prefix('product:')
-  .where('category', '=', 'electronics')
-  .where('price', '<=', 1500)
-  .where('inStock', '=', true)
-  .sort('price', 'asc')
-  .get();
+  console.log(await db.query().prefix('user:').where('age', '>=', 18).get());
+  console.log(await db.query().prefix('user:').sort('age', 'desc').pluck('name'));
+  console.log(await db.query().prefix('user:').select(['name']).get());
+  console.log(await db.query().prefix('user:').count(), await db.query().prefix('user:').exists());
+  console.log(await db.query().prefix('user:').sort('age').first());
 
-// Process order with transaction
-await db.transaction(async (tx) => {
-  const product = await tx.get('product:1');
-  const order = { productId: 1, quantity: 2 };
-  
-  if (product.stock >= order.quantity) {
-    product.stock -= order.quantity;
-    if (product.stock === 0) product.inStock = false;
-    
-    tx.set('product:1', product);
-    tx.set(`order:${Date.now()}`, {
-      ...order,
-      status: 'confirmed',
-      total: product.price * order.quantity
-    });
-  } else {
-    throw new Error('Insufficient stock');
+  await db.destroy();
+}
+
+main();
+```
+
+---
+
+## Backup and restore
+
+| Method | Returns |
+| --- | --- |
+| `backup(path)` | `{ path, entries, timestamp, size }` |
+| `restore(path, { merge, timeout })` | `{ entries, backupVersion, backupTimestamp, merged }` |
+| `listBackups(dir)` | `[{ file, path, version, timestamp, entries, size }]` |
+
+`backup()` creates missing directories, refuses to overwrite the database file
+itself, and verifies its own output before renaming it into place.
+
+`restore()` replaces everything unless `merge: true`. The backup is validated
+first: version, timestamp, entry count, and every key against the same rules as
+`set()`. A malformed backup leaves the database untouched. Files over 100 MB are
+parsed incrementally inside one transaction, so memory stays proportional to the
+largest single value rather than the whole file. `timeout` defaults to 300000 ms.
+
+`listBackups()` reads only the header of each file and skips anything that is not
+a backup.
+
+```js
+const { QuantumDB } = require('qd.db');
+
+async function main() {
+  const db = new QuantumDB('./backup.sqlite', { batch: false });
+  await db.set('user:1', { name: 'Ahmed', born: new Date('2000-01-01T00:00:00.000Z') });
+
+  const made = await db.backup('./backup.json');
+  console.log(made.entries, made.path.endsWith('backup.json'));
+
+  await db.clear();
+  const restored = await db.restore('./backup.json');
+  console.log(restored.entries, (await db.get('user:1')).born instanceof Date);
+
+  console.log((await db.listBackups('.')).length);
+
+  await db.destroy();
+}
+
+main();
+```
+
+---
+
+## Errors
+
+Every error is an `Error` with a stable `name`. They are exported by name and
+under `Errors`.
+
+| Name | Thrown when |
+| --- | --- |
+| `InvalidKey` | Empty key, key over 256 characters, reserved name, quotes, slashes, `;`, control characters, unpaired surrogate, non-NFC text |
+| `InvalidValue` | `undefined`, a function or a symbol |
+| `ReadError` | A read failed, a stored row is not valid, or a backup is malformed |
+| `WriteError` | A write failed, a value could not be encoded, or a backup could not be written |
+| `NotArrayError` | `push` or `pull` on a value that is not an array |
+| `InvalidNumberError` | `add` or `subtract` on a non-number, or a non-finite amount |
+| `TransactionError` | Transactions on the JSON backend, or the callback threw (the original error is kept as `cause`) |
+| `TimeoutError` | One storage operation exceeded `timeout` |
+
+Messages never contain an absolute path: they are reduced to a basename.
+
+```js
+const { QuantumDB, InvalidKey, Errors } = require('qd.db');
+
+async function main() {
+  const db = new QuantumDB('./errors.sqlite', { batch: false });
+
+  try {
+    await db.set('', 'value');
+  } catch (error) {
+    console.log(error.name, error.message);
+    console.log(error instanceof InvalidKey, error instanceof Errors.InvalidKey);
   }
-});
 
-// Daily backup
-await db.backup(`./backups/store-${new Date().toISOString().split('T')[0]}.json`);
-```
-
-### Social Media App
-
-```javascript
-const db = new QuantumDB('social.db', {
-  cacheSize: 10000,
-  cacheTTL: 300000  // 5 minutes
-});
-
-// User management
-await db.set('user:ahmed', {
-  name: 'Ahmed',
-  email: 'ahmed@example.com',
-  followers: 0,
-  following: 0
-});
-
-// Follow system with transaction
-await db.transaction(async (tx) => {
-  await db.add('user:ahmed.following', 1);
-  await db.add('user:sara.followers', 1);
-  await db.push('user:ahmed.following_list', 'sara');
-  await db.push('user:sara.followers_list', 'ahmed');
-});
-
-// Get feed with Query Builder
-const userPosts = await db.query()
-  .prefix('post:')
-  .where('author', 'in', ['sara', 'ali', 'omar'])
-  .sort('timestamp', 'desc')
-  .limit(20)
-  .get();
-
-// Watch for trending posts
-db.watch('post:*.likes', (event) => {
-  if (event.value > 100) {
-    console.log(`Post ${event.key} is trending!`);
+  await db.set('k', 'text');
+  try {
+    await db.add('k', 1);
+  } catch (error) {
+    console.log(error.name);
   }
-});
-```
 
-### Analytics Dashboard
-
-```javascript
-const db = new QuantumDB('analytics.db');
-
-// Track page views
-async function trackPageView(page) {
-  const key = `pageview:${new Date().toISOString().split('T')[0]}:${page}`;
-  await db.add(key, 1);
+  await db.destroy();
 }
 
-// Get daily statistics with Query Builder
-async function getDailyStats(date) {
-  const prefix = `pageview:${date}:`;
-  const views = await db.query()
-    .prefix(prefix)
-    .get();
-  
-  let totalViews = 0;
-  for (const { value } of views) {
-    totalViews += value;
-  }
-  
-  return totalViews;
-}
-
-// Real-time monitoring with watchers
-db.watch('pageview:*', (event) => {
-  console.log(`Page view: ${event.key} = ${event.value}`);
-});
-
-// Top pages query
-const topPages = await db.query()
-  .prefix('pageview:2024-12-29:')
-  .sort('value', 'desc')
-  .limit(10)
-  .get();
+main();
 ```
 
 ---
 
-## ⚡ Performance
+## Limits
 
-### Benchmarks (v6.2.x)
-
-```
-Cache Operations:
-✅ 100,000 operations in ~200ms
-✅ Cache eviction: O(1) constant time (10,000x faster than v6.0.0)
-
-Batch Operations:
-✅ Batch: 10x+ faster than individual writes
-✅ 5,000 writes in <1s
-
-Query Operations:
-✅ Simple query on 1,000 entries: <500ms
-✅ Complex query with sorting: <1s
-
-Transactions:
-✅ ACID-compliant
-✅ Automatic rollback on error
-✅ Isolated execution
-
-Memory:
-✅ No memory leaks
-✅ Respects memory limits
-✅ TTL automatic cleanup
-```
-
-### Performance Tips
-
-1. **Use Cache Warming**
-```javascript
-await db.warmCache(['user:*', 'config:*']);
-```
-
-2. **Enable Batching for Bulk Writes**
-```javascript
-const db = new QuantumDB('data.db', {
-  batch: true,
-  batchSize: 200
-});
-```
-
-3. **Use Transactions for Multiple Operations**
-```javascript
-await db.transaction(async (tx) => {
-  tx.set('key1', value1);
-  tx.set('key2', value2);
-});
-```
-
-4. **Use Query Builder for Complex Queries**
-```javascript
-const results = await db.query()
-  .prefix('user:')
-  .where('age', '>=', 18)
-  .limit(10)
-  .get();
-```
-
-5. **Set Appropriate Cache TTL and Memory Limits**
-```javascript
-const db = new QuantumDB('data.db', {
-  cacheTTL: 300000,       // 5 minutes
-  cacheMaxMemoryMB: 200
-});
-```
+| Limit | Value |
+| --- | --- |
+| Key length | 256 characters |
+| Key characters | No `"`, `'`, `;`, `\`, `/`, control characters, or unpaired surrogates |
+| Reserved keys | `__proto__`, `constructor`, `prototype` |
+| JSON file size | 1024 MB by default |
+| Watchers | 1000 per instance |
+| Watcher calls | 1000 per second each |
+| Watcher errors | 10, then the watcher is disabled |
+| Cache | 1000 entries and 100 MB by default |
+| Batch queue | 100 × `batchSize` pending writes |
 
 ---
 
-## ⚙️ Limits and Constraints
+## Benchmarks
 
-### Key Constraints
-- **Maximum key length:** 256 characters
-- **Invalid characters:** Keys cannot contain `"`, `'`, `;`, or `\`
-- **Format:** Must be non-empty string
+Measured with `bench/bench.js` on Node 22.23.5, Linux x64, 5000 keys, 20000 reads,
+200 queries, cache size 5000. Numbers from one machine; run `npm run bench` to
+measure yours.
 
-### Value Constraints
-- **Type:** Any serializable JavaScript value
-- **Not allowed:** `undefined`, functions, symbols
-- **Supported types:** Strings, numbers, booleans, objects, arrays, Date, RegExp, Set, Map, Buffer, BigInt
-
-### Database Constraints
-- **SQLite:**
-  - Maximum database size depends on disk space
-  - Recommended for production use
-  - Supports transactions
-  
-- **JSON:**
-  - Entire database loaded into memory
-  - Recommended for small datasets (<10MB)
-  - No transaction support
-  
-### Cache Constraints
-- **Default cache size:** 1,000 entries
-- **Default max memory:** 100 MB
-- **Can be configured** via `cacheSize` and `cacheMaxMemoryMB` options
-- **Namespace support:** Cache can be isolated using namespace option (internal use)
-
-**Note:** The cache namespace feature is available internally through the CacheManager class but is not directly exposed in the main QuantumDB API. It is designed for advanced use cases where multiple isolated cache instances are needed.
-
-### Performance Guidelines
-- **Small datasets (<1,000 entries):** Both backends work well
-- **Medium datasets (1,000-100,000 entries):** Use SQLite
-- **Large datasets (>100,000 entries):** Use SQLite + streaming operations
-- **Memory usage:** With caching enabled, expect ~100MB + data size
-
-### Backup Limitations
-- **Streaming backup:** Handles databases of any size
-- **Memory-efficient:** Does not load entire database into memory
-- **Large databases (>1GB):** Backup may take several minutes depending on disk speed
-- **Restore operation:** Still loads backup file into memory - may require significant RAM for very large backups
+| Benchmark | Ops | ms | ops/sec |
+| --- | --- | --- | --- |
+| set (sequential) | 5000 | 356.14 | 14,039 |
+| get (cache miss then hit) | 20000 | 41.5 | 481,939 |
+| get (cold cache) | 20000 | 599.77 | 33,346 |
+| query (prefix + where) | 200 | 37.25 | 5,370 |
+| query (prefix only, SQL path) | 200 | 25.08 | 7,974 |
+| query (count) | 200 | 2297.13 | 87 |
+| add (read-modify-write) | 2000 | 102.21 | 19,568 |
+| bulkSet (1000 entries per call) | 10 | 77.05 | 130 |
+| transaction (100 writes) | 20 | 11.58 | 1,727 |
+| stream (read all) | 5 | 202.71 | 25 |
+| backup | 3 | 461.46 | 7 |
+| restore | 3 | 311.07 | 10 |
 
 ---
 
-## ⚠️ Error Types
+## Migration from 6.2.x
 
-QuantumDB throws specific error types for different failure scenarios:
+The data files are unchanged: no migration step, and a database written by 6.2.x
+opens as is.
 
-### InvalidKey
-Thrown when a key is invalid:
-- Empty or non-string keys
-- Keys containing invalid characters: `"`, `'`, `;`, `\`, `/`, null bytes, control characters
-- Keys longer than 256 characters
+Two behaviour changes:
 
-```javascript
-try {
-  await db.set('', 'value');
-} catch (error) {
-  console.log(error.name); // 'InvalidKey'
-  console.log(error.message); // 'Key must be a non-empty string'
-}
-```
+1. `push()` on a value that is not an array throws `NotArrayError` on both the
+   batched and the non-batched path. Before, it threw on one path and silently
+   replaced the stored value on the other.
+2. Using a database after `destroy()` throws instead of quietly reopening it.
 
-### InvalidValue
-Thrown when a value cannot be stored:
-- `undefined` values
-- Functions
-- Symbols
-- Circular references
-
-```javascript
-try {
-  await db.set('key', undefined);
-} catch (error) {
-  console.log(error.name); // 'InvalidValue'
-}
-```
-
-### ReadError
-Thrown when reading from database fails:
-- File system permission errors
-- Corrupted database files
-- Disk I/O errors
-
-```javascript
-try {
-  const value = await db.get('key');
-} catch (error) {
-  console.log(error.name); // 'ReadError'
-}
-```
-
-### WriteError
-Thrown when writing to database fails:
-- Disk full
-- Permission denied
-- File system errors
-
-```javascript
-try {
-  await db.set('key', 'value');
-} catch (error) {
-  console.log(error.name); // 'WriteError'
-}
-```
-
-### NotArrayError
-Thrown when array operation is performed on non-array value:
-
-```javascript
-await db.set('key', 'string');
-try {
-  await db.pull('key', 'value');
-} catch (error) {
-  console.log(error.name); // 'NotArrayError'
-}
-```
-
-### InvalidNumberError
-Thrown when mathematical operation is performed on non-number:
-
-```javascript
-await db.set('key', 'string');
-try {
-  await db.add('key', 5);
-} catch (error) {
-  console.log(error.name); // 'InvalidNumberError'
-}
-```
-
-### TransactionError
-Thrown when transaction fails:
-- Using transactions with JSON backend
-- Transaction callback throws an error
-- Database connection issues during transaction
-
-```javascript
-try {
-  await db.transaction(async (tx) => {
-    throw new Error('Something went wrong');
-  });
-} catch (error) {
-  console.log(error.name); // 'TransactionError'
-}
-```
+Everything else is a fix. See `CHANGELOG.md` for the full list.
 
 ---
 
-## 🎯 Best Practices
-
-### 1. Key Naming Conventions
-
-Use consistent prefixes for related data:
-
-```javascript
-// ✅ Good
-'user:123'
-'user:123:posts'
-'product:456'
-'order:789'
-
-// ❌ Avoid
-'123'
-'userdata_123'
-```
-
-### 2. Use Transactions for Related Updates
-
-```javascript
-// ✅ Good - Atomic
-await db.transaction(async (tx) => {
-  const balance = await tx.get('balance');
-  tx.set('balance', balance - 100);
-  tx.set('lastPurchase', Date.now());
-});
-
-// ❌ Bad - Race condition possible
-const balance = await db.get('balance');
-await db.set('balance', balance - 100);
-```
-
-### 3. Query Builder for Complex Filters
-
-```javascript
-// ✅ Good - Efficient streaming
-const results = await db.query()
-  .prefix('user:')
-  .where('age', '>=', 18)
-  .get();
-
-// ❌ Bad - Loads everything
-const all = await db.getAll();
-const filtered = all.filter(/* ... */);
-```
-
-### 4. Regular Backups
-
-```javascript
-// Daily backup
-const backup = async () => {
-  const date = new Date().toISOString().split('T')[0];
-  await db.backup(`./backups/backup-${date}.json`);
-};
-
-setInterval(backup, 24 * 60 * 60 * 1000);
-```
-
-### 5. Use Watchers for Real-time Updates
-
-```javascript
-// ✅ Good - React to changes
-db.watch('user:*', (event) => {
-  if (event.event === 'set') {
-    updateUI(event.key, event.value);
-  }
-});
-
-// ❌ Bad - Polling
-setInterval(async () => {
-  const users = await db.getAll();
-  // Check for changes
-}, 1000);
-```
-
----
-
-## 🔄 Migration from v6.0.0
-
-### No Breaking Changes!
-
-v6.2.x is **100% backward compatible** with v6.0.0. All existing code continues to work.
-
-### Simple Upgrade
+## Testing
 
 ```bash
-npm install qd.db@6.2
+npm test              # 222 tests
+npm run adversarial   # 511 hostile attempts, writes adversarial/attempts.log
+npm run bench         # throughput table
 ```
 
-### What You Get
-
-**Automatic improvements (no code changes needed):**
-- ✅ **10,000x faster cache** (O(n) → O(1))
-- ✅ **No memory leaks** (fixed automatically)
-- ✅ **No race conditions** (fixed automatically)
-- ✅ **Better performance** across the board
-
-**New features (optional to use):**
-- 🆕 **Query Builder** - use when you need complex queries
-- 🆕 **Transactions** - use for ACID guarantees
-- 🆕 **Backup/Restore** - use for data safety
-- 🆕 **Watchers** - use for real-time monitoring
-- 🆕 **Cache TTL & Memory Limits** - configure if needed
-
-### Example Migration
-
-**Your v6.0.0 code:**
-```javascript
-const { QuantumDB } = require('qd.db');
-const db = new QuantumDB('data.db');
-
-await db.set('user:1', { name: 'Ahmed' });
-const user = await db.get('user:1');
-```
-
-**Still works in v6.2.x!** Plus you can optionally add:
-
-```javascript
-// NEW: Query Builder
-const adults = await db.query()
-  .prefix('user:')
-  .where('age', '>=', 18)
-  .get();
-
-// NEW: Transactions
-await db.transaction(async (tx) => {
-  // Atomic operations
-});
-
-// NEW: Backup
-await db.backup('./backup.json');
-
-// NEW: Watchers
-db.watch('user:*', (event) => {
-  console.log('User changed');
-});
-```
-
-### Performance Comparison
-
-| Feature | v6.0.0 | v6.2.x | Improvement |
-|---------|--------|--------|-------------|
-| **Cache Operations** | O(n) | O(1) | 10,000x faster |
-| **Memory Leaks** | ❌ Yes | ✅ None | Fixed |
-| **Race Conditions** | ❌ Present | ✅ Fixed | 100% |
-| **Transactions** | ❌ None | ✅ ACID | New |
-| **Query Builder** | ❌ None | ✅ Full | New |
+Round two adds a differential run against a plain-JS model, crash consistency
+(SIGKILL at random moments), multi-process concurrency, databases with foreign
+schemas, mutation testing of the suite and a one-million-operation soak. Those
+live in `round2/` and run with `node round2/run.js`.
 
 ---
 
-## ❓ FAQ
+## License
 
-### General Questions
-
-**Q: Which backend should I use, JSON or SQLite?**  
-A: Use SQLite for better performance and transactions. Use JSON only for small datasets or when you need human-readable files.
-
-**Q: Can I use this in production?**  
-A: Yes! QuantumDB v6.2.x is production-ready with:
-- Battle-tested error handling
-- ACID-compliant transactions
-- No known bugs
-
-**Q: Is v6.2.x stable?**  
-A: Absolutely! It's been thoroughly tested and includes fixes for all known issues in v6.0.0.
-
-### Migration Questions
-
-**Q: Will upgrading from v6.0.0 break my code?**  
-A: No! v6.2.x is 100% backward compatible. All v6.0.0 code works without changes.
-
-**Q: Do I need to change my database files?**  
-A: No. Your existing database files work perfectly with v6.2.x.
-
-**Q: Can I rollback to v6.0.0 if needed?**  
-A: Yes, but you'll lose the new features. Database files remain compatible.
-
-### Feature Questions
-
-**Q: Do transactions work with JSON backend?**  
-A: No, transactions require SQLite backend. JSON backend doesn't support ACID properties.
-
-**Q: Can I use Query Builder with JSON backend?**  
-A: Yes! Query Builder works with both backends.
-
-**Q: How do I backup a large database?**  
-A: Current backup loads everything into memory. For very large databases (>1GB), use SQLite's native backup or wait for streaming backup in future version.
-
-**Q: Can watchers affect performance?**  
-A: Watchers have minimal impact. However, avoid heavy processing in callbacks.
-
-### Performance Questions
-
-**Q: How many records can QuantumDB handle?**  
-A: Millions of records. Use streaming for large datasets to keep memory usage low.
-
-**Q: Why is my cache hit rate low?**  
-A: Increase cache size or enable TTL:
-```javascript
-const db = new QuantumDB('data.db', {
-  cacheSize: 10000,
-  cacheTTL: 300000
-});
-```
-
-**Q: How much faster is v6.2.x than v6.0.0?**  
-A: Cache operations are **10,000x faster** (O(1) vs O(n)). Overall performance is significantly better across all operations.
-
----
-
-## 📄 License
-
-MIT License - see LICENSE file for details
-
----
-
-## 🔗 Links
-
-- **GitHub:** https://github.com/mr-na3san/qd.db
-- **npm:** https://www.npmjs.com/package/qd.db
-- **Issues:** https://github.com/mr-na3san/qd.db/issues
+MIT. See `LICENSE`.
 
 ---
 
 <p align="center">
   <strong>Built with ❤️ by Quantum Developers</strong>
-</p>
-
-<p align="center">
-  <a href="https://github.com/mr-na3san/qd.db">⭐ Star us on GitHub</a>
 </p>

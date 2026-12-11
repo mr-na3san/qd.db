@@ -72,6 +72,7 @@ export interface QuantumDBOptions {
   operationTimeout?: number;
   keepConnectionOpen?: boolean;
   timeout?: number;
+  walMode?: boolean;
 }
 
 export interface DatabaseStats {
