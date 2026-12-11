@@ -9,6 +9,19 @@ const {
 const { validateKey, validateValue } = require('../utils/helpers');
 
 /**
+ * Build a RegExp that is safe to test repeatedly. A global or sticky pattern
+ * keeps its lastIndex between calls, which makes every other match fail.
+ * @param {RegExp} pattern Pattern to normalize
+ * @returns {RegExp} Pattern without state
+ */
+function statelessPattern(pattern) {
+  if (!pattern.global && !pattern.sticky) {
+    return pattern;
+  }
+  return new RegExp(pattern.source, pattern.flags.replace(/[gy]/g, ''));
+}
+
+/**
  * Get value by key with cache support
  * @param {DatabaseConnection} db Database instance
  * @param {string} key Key to retrieve
@@ -17,7 +30,7 @@ const { validateKey, validateValue } = require('../utils/helpers');
  */
 async function get(db, key, cache = null) {
   validateKey(key);
-  
+
   if (cache && cache.has(key)) {
     return cache.get(key);
   }
@@ -29,7 +42,8 @@ async function get(db, key, cache = null) {
     }
     return value;
   } catch (error) {
-    throw new ReadError(error.message);
+    if (error instanceof ReadError) throw error;
+    throw new ReadError(error.message, { cause: error });
   }
 }
 
@@ -41,16 +55,16 @@ async function get(db, key, cache = null) {
  * @param {CacheManager} cache Cache instance
  */
 async function set(db, key, value, cache = null) {
-  validateKey(key);
-  validateValue(value);
-  
+  // Callers validate before they reach this point (QuantumDB.set validates
+  // before a write is queued, and the helpers validate their own arguments).
   try {
     await db.setValue(key, value);
     if (cache) {
       cache.set(key, value);
     }
   } catch (error) {
-    throw new WriteError(error.message);
+    if (error instanceof WriteError) throw error;
+    throw new WriteError(error.message, { cause: error });
   }
 }
 
@@ -64,14 +78,18 @@ async function set(db, key, value, cache = null) {
 async function push(db, key, value, cache = null) {
   validateKey(key);
   validateValue(value);
-  
+
   try {
-    let array = await get(db, key, cache);
-    if (!Array.isArray(array)) array = [];
+    const current = await get(db, key, cache);
+    if (current !== undefined && !Array.isArray(current)) {
+      throw new NotArrayError();
+    }
+    const array = current === undefined ? [] : [...current];
     array.push(value);
     await set(db, key, array, cache);
   } catch (error) {
-    throw new WriteError(error.message);
+    if (error instanceof NotArrayError || error instanceof InvalidValue) throw error;
+    throw new WriteError(error.message, { cause: error });
   }
 }
 
@@ -85,15 +103,15 @@ async function push(db, key, value, cache = null) {
 async function pull(db, key, value, cache = null) {
   validateKey(key);
   validateValue(value);
-  
+
   try {
     const array = await get(db, key, cache);
     if (!Array.isArray(array)) throw new NotArrayError();
     const filtered = array.filter(item => item !== value);
     await set(db, key, filtered, cache);
   } catch (error) {
-    if (error instanceof NotArrayError) throw error;
-    throw new WriteError(error.message);
+    if (error instanceof NotArrayError || error instanceof InvalidValue) throw error;
+    throw new WriteError(error.message, { cause: error });
   }
 }
 
@@ -105,14 +123,15 @@ async function pull(db, key, value, cache = null) {
  */
 async function deleteKey(db, key, cache = null) {
   validateKey(key);
-  
+
   try {
     await db.deleteValue(key);
     if (cache) {
       cache.delete(key);
     }
   } catch (error) {
-    throw new WriteError(error.message);
+    if (error instanceof WriteError) throw error;
+    throw new WriteError(error.message, { cause: error });
   }
 }
 
@@ -124,14 +143,16 @@ async function deleteKey(db, key, cache = null) {
  */
 async function bulkDelete(db, keys, cache = null) {
   if (!Array.isArray(keys)) throw new InvalidValue('Keys must be an array');
-  
+  keys.forEach(key => validateKey(key));
+
   try {
     await db.batchDelete(keys);
     if (cache) {
       keys.forEach(key => cache.delete(key));
     }
   } catch (error) {
-    throw new WriteError(error.message);
+    if (error instanceof WriteError) throw error;
+    throw new WriteError(error.message, { cause: error });
   }
 }
 
@@ -143,9 +164,12 @@ async function bulkDelete(db, keys, cache = null) {
  */
 async function bulkSet(db, entries, cache = null) {
   if (!Array.isArray(entries)) throw new InvalidValue('Entries must be an array');
-  
+
   entries.forEach(entry => {
-    if (!entry.key || entry.value === undefined) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new InvalidValue('Each entry must be an object with key and value');
+    }
+    if (entry.value === undefined) {
       throw new InvalidValue('Each entry must have key and value');
     }
     validateKey(entry.key);
@@ -158,7 +182,8 @@ async function bulkSet(db, entries, cache = null) {
       entries.forEach(({ key, value }) => cache.set(key, value));
     }
   } catch (error) {
-    throw new WriteError(error.message);
+    if (error instanceof WriteError) throw error;
+    throw new WriteError(error.message, { cause: error });
   }
 }
 
@@ -172,7 +197,8 @@ async function getAll(db) {
     const data = await db.readData();
     return Object.entries(data).map(([key, value]) => ({ key, value }));
   } catch (error) {
-    throw new ReadError(error.message);
+    if (error instanceof ReadError) throw error;
+    throw new ReadError(error.message, { cause: error });
   }
 }
 
@@ -183,12 +209,13 @@ async function getAll(db) {
  */
 async function clearAll(db, cache = null) {
   try {
-    await db.writeData({});
+    await db.writeData(Object.create(null));
     if (cache) {
       cache.clear();
     }
   } catch (error) {
-    throw new WriteError(error.message);
+    if (error instanceof WriteError) throw error;
+    throw new WriteError(error.message, { cause: error });
   }
 }
 
@@ -201,21 +228,21 @@ async function clearAll(db, cache = null) {
  */
 async function add(db, key, amount = 1, cache = null) {
   validateKey(key);
-  if (typeof amount !== 'number' || !isFinite(amount)) {
+  if (typeof amount !== 'number' || !Number.isFinite(amount)) {
     throw new InvalidNumberError('Amount must be a finite number');
   }
-  
+
   try {
     const current = await get(db, key, cache);
     if (current !== undefined && typeof current !== 'number') {
       throw new InvalidNumberError('Current value must be a number');
     }
-    const newValue = (current || 0) + amount;
+    const newValue = (current === undefined ? 0 : current) + amount;
     await set(db, key, newValue, cache);
     return newValue;
   } catch (error) {
-    if (error instanceof InvalidNumberError) throw error;
-    throw new WriteError(error.message);
+    if (error instanceof InvalidNumberError || error instanceof InvalidValue) throw error;
+    throw new WriteError(error.message, { cause: error });
   }
 }
 
@@ -228,21 +255,21 @@ async function add(db, key, amount = 1, cache = null) {
  */
 async function subtract(db, key, amount = 1, cache = null) {
   validateKey(key);
-  if (typeof amount !== 'number' || !isFinite(amount)) {
+  if (typeof amount !== 'number' || !Number.isFinite(amount)) {
     throw new InvalidNumberError('Amount must be a finite number');
   }
-  
+
   try {
     const current = await get(db, key, cache);
     if (current !== undefined && typeof current !== 'number') {
       throw new InvalidNumberError('Current value must be a number');
     }
-    const newValue = (current || 0) - amount;
+    const newValue = (current === undefined ? 0 : current) - amount;
     await set(db, key, newValue, cache);
     return newValue;
   } catch (error) {
-    if (error instanceof InvalidNumberError) throw error;
-    throw new WriteError(error.message);
+    if (error instanceof InvalidNumberError || error instanceof InvalidValue) throw error;
+    throw new WriteError(error.message, { cause: error });
   }
 }
 
@@ -255,7 +282,7 @@ async function subtract(db, key, amount = 1, cache = null) {
  */
 async function has(db, key, cache = null) {
   validateKey(key);
-  
+
   if (cache && cache.has(key)) {
     return true;
   }
@@ -264,7 +291,8 @@ async function has(db, key, cache = null) {
     const value = await db.getValue(key);
     return value !== undefined;
   } catch (error) {
-    throw new ReadError(error.message);
+    if (error instanceof ReadError) throw error;
+    throw new ReadError(error.message, { cause: error });
   }
 }
 
@@ -276,17 +304,19 @@ async function has(db, key, cache = null) {
  */
 async function findKeys(db, pattern) {
   if (!(pattern instanceof RegExp)) throw new InvalidValue('Pattern must be a RegExp');
-  
+  const matcher = statelessPattern(pattern);
+
   try {
     const keys = [];
     for await (const { key } of db.streamEntries()) {
-      if (pattern.test(key)) {
+      if (matcher.test(key)) {
         keys.push(key);
       }
     }
     return keys;
   } catch (error) {
-    throw new ReadError(error.message);
+    if (error instanceof ReadError) throw error;
+    throw new ReadError(error.message, { cause: error });
   }
 }
 
@@ -298,7 +328,7 @@ async function findKeys(db, pattern) {
  */
 async function startsWith(db, prefix) {
   validateKey(prefix);
-  
+
   try {
     const keys = [];
     for await (const { key } of db.streamEntries()) {
@@ -308,7 +338,8 @@ async function startsWith(db, prefix) {
     }
     return keys;
   } catch (error) {
-    throw new ReadError(error.message);
+    if (error instanceof ReadError) throw error;
+    throw new ReadError(error.message, { cause: error });
   }
 }
 
@@ -323,7 +354,8 @@ async function* streamAll(db) {
       yield entry;
     }
   } catch (error) {
-    throw new ReadError(error.message);
+    if (error instanceof ReadError) throw error;
+    throw new ReadError(error.message, { cause: error });
   }
 }
 

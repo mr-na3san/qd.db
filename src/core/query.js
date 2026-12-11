@@ -1,5 +1,19 @@
 const validOperators = Object.freeze(new Set(['=', '==', '!=', '>', '>=', '<', '<=', 'contains', 'startsWith', 'endsWith', 'in', 'notIn']));
 const limitedSortThreshold = 1000;
+const reservedPathSegments = Object.freeze(new Set(['__proto__', 'constructor', 'prototype']));
+
+/**
+ * Build a RegExp that is safe to test repeatedly. A global or sticky pattern
+ * keeps its lastIndex between calls, which makes every other match fail.
+ * @param {RegExp} pattern Pattern to normalize
+ * @returns {RegExp} Pattern without state
+ */
+function statelessPattern(pattern) {
+  if (!pattern.global && !pattern.sticky) {
+    return pattern;
+  }
+  return new RegExp(pattern.source, pattern.flags.replace(/[gy]/g, ''));
+}
 
 class QueryBuilder {
   constructor(db) {
@@ -44,7 +58,10 @@ class QueryBuilder {
    * db.query().keyMatches(/^user:\d+$/).get()
    */
   keyMatches(pattern) {
-    this.regexFilter = pattern;
+    if (!(pattern instanceof RegExp)) {
+      throw new TypeError('Pattern must be a RegExp');
+    }
+    this.regexFilter = statelessPattern(pattern);
     return this;
   }
 
@@ -64,6 +81,9 @@ class QueryBuilder {
     }
     if (value === undefined) {
       throw new TypeError('Value cannot be undefined');
+    }
+    if ((operator === 'in' || operator === 'notIn') && !Array.isArray(value)) {
+      throw new TypeError(`Operator "${operator}" requires an array value`);
     }
     this.filters.push({ field, operator, value });
     return this;
@@ -90,6 +110,9 @@ class QueryBuilder {
       }
       if (condition.value === undefined) {
         throw new TypeError(`Condition at index ${index} must have a value`);
+      }
+      if ((condition.operator === 'in' || condition.operator === 'notIn') && !Array.isArray(condition.value)) {
+        throw new TypeError(`Condition at index ${index} must have an array value`);
       }
     });
     this.filters.push(...conditions);
@@ -139,11 +162,17 @@ class QueryBuilder {
    * @returns {QueryBuilder} this
    */
   sort(field, order = 'asc') {
-    this.sortField = field;
+    if (typeof field !== 'string' || !field) {
+      throw new TypeError('Sort field must be a non-empty string');
+    }
+    if (typeof order !== 'string') {
+      throw new TypeError('Sort order must be either "asc" or "desc"');
+    }
     const normalizedOrder = order.toLowerCase();
     if (normalizedOrder !== 'asc' && normalizedOrder !== 'desc') {
       throw new Error('Sort order must be either "asc" or "desc"');
     }
+    this.sortField = field;
     this.sortOrder = normalizedOrder;
     return this;
   }
@@ -159,85 +188,104 @@ class QueryBuilder {
       case '=':
       case '==':
         return fieldValue === filter.value;
-      
+
       case '!=':
         return fieldValue !== filter.value;
-      
+
       case '>':
         return fieldValue > filter.value;
-      
+
       case '>=':
         return fieldValue >= filter.value;
-      
+
       case '<':
         return fieldValue < filter.value;
-      
+
       case '<=':
         return fieldValue <= filter.value;
-      
+
       case 'contains':
-        return String(fieldValue).includes(String(filter.value));
-      
+        return fieldValue !== undefined && fieldValue !== null && String(fieldValue).includes(String(filter.value));
+
       case 'startsWith':
-        return String(fieldValue).startsWith(String(filter.value));
-      
+        return fieldValue !== undefined && fieldValue !== null && String(fieldValue).startsWith(String(filter.value));
+
       case 'endsWith':
-        return String(fieldValue).endsWith(String(filter.value));
-      
+        return fieldValue !== undefined && fieldValue !== null && String(fieldValue).endsWith(String(filter.value));
+
       case 'in':
         return Array.isArray(filter.value) && filter.value.includes(fieldValue);
-      
+
       case 'notIn':
         return Array.isArray(filter.value) && !filter.value.includes(fieldValue);
-      
+
       default:
         return false;
     }
   }
 
   /**
-   * Get nested value from object
+   * Get nested value from object.
+   *
+   * Property names that would walk up the prototype chain are ignored: a field
+   * path like "constructor.prototype" must not reach anything outside the
+   * stored record.
    * @private
    */
   getNestedValue(obj, path) {
+    if (obj === null || obj === undefined) {
+      return undefined;
+    }
+
+    if (typeof path !== 'string') {
+      return undefined;
+    }
+
     if (!path.includes('.')) {
-      return obj[path];
+      return reservedPathSegments.has(path) ? undefined : obj[path];
     }
 
     const parts = path.split('.');
     let current = obj;
-    
+
     for (const part of parts) {
       if (current === null || current === undefined) {
         return undefined;
       }
+      if (reservedPathSegments.has(part)) {
+        return undefined;
+      }
       current = current[part];
     }
-    
+
     return current;
   }
 
   sortComparator(a, b, field, order) {
     const aVal = this.getNestedValue(a, field);
     const bVal = this.getNestedValue(b, field);
-    
+
     if (aVal === bVal) return 0;
     if (aVal === null || aVal === undefined) return 1;
     if (bVal === null || bVal === undefined) return -1;
-    
+
     const comparison = aVal < bVal ? -1 : 1;
     return order === 'asc' ? comparison : -comparison;
   }
 
   /**
-   * Safely parse value
+   * Safely parse a stored string value.
+   *
+   * Values coming out of the storage layer are already typed, so this is only
+   * used for legacy rows that hold raw JSON text. Re-parsing a real string
+   * would turn "123" into a number and change what the caller gets back.
    * @private
    */
   parseValue(value) {
     if (value === null || typeof value !== 'string') {
       return value;
     }
-    
+
     try {
       return JSON.parse(value);
     } catch (error) {
@@ -245,11 +293,61 @@ class QueryBuilder {
     }
   }
 
+  /**
+   * Shape one row into a query result.
+   * @private
+   */
+  toResult(key, data) {
+    if (typeof data === 'object' && data !== null && !Array.isArray(data)) {
+      return { key, ...data };
+    }
+    return { key, value: data };
+  }
+
+  /**
+   * Apply select() to a result set.
+   * @private
+   */
+  applySelection(results) {
+    if (!this.selectFields) {
+      return results;
+    }
+
+    return results.map(item => {
+      const selected = { key: item.key };
+      for (const field of this.selectFields) {
+        // defineProperty keeps a field literally named "__proto__" from
+        // rewriting the prototype of the result object.
+        Object.defineProperty(selected, field, {
+          value: this.getNestedValue(item, field),
+          enumerable: true,
+          writable: true,
+          configurable: true
+        });
+      }
+      return selected;
+    });
+  }
+
   async get() {
     if (this.canUseSQLOptimization()) {
       return this.getSQLOptimized();
     }
-    
+
+    return this.getByStreaming();
+  }
+
+  /**
+   * The portable path: read every key and filter in JavaScript.
+   * Kept separate from get() so a failed SQL attempt can fall back to it
+   * without re-entering the SQL branch and looping forever.
+   * @private
+   */
+  async getByStreaming() {
+    if (typeof this.db.flush === 'function') {
+      await this.db.flush();
+    }
+
     let results = [];
     let processed = 0;
     const useLimitedSort = this.sortField && this.limitValue && this.limitValue < limitedSortThreshold;
@@ -264,7 +362,7 @@ class QueryBuilder {
         continue;
       }
 
-      const data = this.parseValue(value);
+      const data = value;
 
       let matches = true;
       for (const filter of this.filters) {
@@ -276,10 +374,8 @@ class QueryBuilder {
 
       if (!matches) continue;
 
-      const result = typeof data === 'object' && data !== null && !Array.isArray(data)
-        ? { key, ...data }
-        : { key, value: data };
-      
+      const result = this.toResult(key, data);
+
       if (useLimitedSort) {
         results.push(result);
         if (results.length > this.limitValue + this.offsetValue) {
@@ -308,73 +404,74 @@ class QueryBuilder {
       results = results.slice(0, this.limitValue);
     }
 
-    if (this.selectFields) {
-      results = results.map(item => {
-        const selected = { key: item.key };
-        for (const field of this.selectFields) {
-          selected[field] = this.getNestedValue(item, field);
-        }
-        return selected;
-      });
-    }
-
-    return results;
+    return this.applySelection(results);
   }
-  
+
+  /**
+   * The SQL path can only answer queries it can express exactly: a key prefix,
+   * no field filters, and either no sort or a sort by key.
+   * @private
+   */
   canUseSQLOptimization() {
     try {
-      return !this.db.db.isJSON && 
-             this.db.db.db && 
+      return !this.db.db.isJSON &&
+             this.db.db.db &&
              this.db.db.isConnected &&
-             this.prefixFilter && 
-             !this.regexFilter && 
-             this.filters.length === 0;
+             this.prefixFilter &&
+             !this.regexFilter &&
+             this.filters.length === 0 &&
+             (!this.sortField || this.sortField === 'key');
     } catch {
       return false;
     }
   }
-  
+
   async getSQLOptimized() {
     try {
       await this.db.db.connect();
       const sqlDb = this.db.db.db;
-      
+
       if (!sqlDb) {
-        return this.get();
+        return this.getByStreaming();
       }
-      
-      let query = 'SELECT key, value FROM data WHERE key LIKE ?';
-      const params = [this.prefixFilter + '%'];
-      
+
+      if (typeof this.db.flush === 'function') {
+        await this.db.flush();
+      }
+
+      // LIKE narrows the scan using the key index, and substr() makes the
+      // comparison case sensitive: SQLite's LIKE is not.
+      let query = 'SELECT key, value FROM data WHERE key LIKE ? AND substr(key, 1, ?) = ?';
+      const params = [this.prefixFilter + '%', this.prefixFilter.length, this.prefixFilter];
+
       if (this.sortField === 'key') {
         const safeOrder = this.sortOrder === 'desc' ? 'DESC' : 'ASC';
         query += ` ORDER BY key ${safeOrder}`;
       }
-      
-      if (this.limitValue) {
-        query += ` LIMIT ?`;
+
+      if (this.limitValue !== null) {
+        query += ' LIMIT ?';
         params.push(this.limitValue);
-        
+
         if (this.offsetValue) {
-          query += ` OFFSET ?`;
+          query += ' OFFSET ?';
           params.push(this.offsetValue);
         }
+      } else if (this.offsetValue) {
+        // SQLite only accepts OFFSET after a LIMIT; -1 means "no limit".
+        query += ' LIMIT -1 OFFSET ?';
+        params.push(this.offsetValue);
       }
-      
+
       const Serializer = require('../utils/serializer');
       const rows = sqlDb.prepare(query).all(...params);
-      
-      return rows.map(row => {
-        const value = Serializer.deserialize(row.value);
-        const data = this.parseValue(value);
-        return typeof data === 'object' && data !== null && !Array.isArray(data)
-          ? { key: row.key, ...data }
-          : { key: row.key, value: data };
-      });
+
+      const results = rows.map(row => this.toResult(row.key, Serializer.deserialize(row.value)));
+      return this.applySelection(results);
     } catch (error) {
       const { defaultLogger } = require('../utils/logger');
       defaultLogger.warn(`SQL optimization failed, falling back to streaming: ${error.message}`);
-      return this.get();
+      return this.getByStreaming();
     }
   }
 
@@ -383,6 +480,10 @@ class QueryBuilder {
    * @returns {Promise<number>} Count
    */
   async count() {
+    if (typeof this.db.flush === 'function') {
+      await this.db.flush();
+    }
+
     let count = 0;
 
     for await (const { key, value } of this.db.stream()) {
@@ -395,7 +496,7 @@ class QueryBuilder {
         continue;
       }
 
-      const data = this.parseValue(value);
+      const data = value;
 
       // Apply filters
       let matches = true;
@@ -421,9 +522,12 @@ class QueryBuilder {
   async first() {
     const originalLimit = this.limitValue;
     this.limitValue = 1;
-    const results = await this.get();
-    this.limitValue = originalLimit;
-    return results[0] || null;
+    try {
+      const results = await this.get();
+      return results[0] || null;
+    } finally {
+      this.limitValue = originalLimit;
+    }
   }
 
   /**

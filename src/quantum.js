@@ -5,14 +5,17 @@ const BackupManager = require('./core/backup');
 const WatcherManager = require('./core/watcher');
 const QueryBuilder = require('./core/query');
 const operations = require('./core/operations');
-const { TransactionError, NotArrayError } = require('./utils/errors');
-const { defaultLogger } = require('./utils/logger');
+const { TransactionError, NotArrayError, InvalidNumberError, InvalidValue } = require('./utils/errors');
+const { validateKey, validateValue, redactPaths } = require('./utils/helpers');
+const Serializer = require('./utils/serializer');
 
 const allowedOptions = new Set([
   'cache', 'cacheSize', 'cacheTTL', 'cacheMaxMemoryMB',
   'batch', 'batchSize', 'batchDelay', 'operationTimeout',
   'keepConnectionOpen', 'timeout', 'walMode'
 ]);
+
+const now = () => Number(process.hrtime.bigint()) / 1e6;
 
 class QuantumDB {
   /**
@@ -34,22 +37,57 @@ class QuantumDB {
     if (typeof filename !== 'string' || filename.trim() === '') {
       throw new TypeError('Filename must be a non-empty string');
     }
-    
+
     if (filename.length > 255) {
       throw new Error('Filename must be 255 characters or less');
     }
-    
-    const invalidChars = /[\x00-\x1f<>:"|?*]/;
-    if (invalidChars.test(filename)) {
+
+    if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+      throw new TypeError('Options must be an object');
+    }
+
+    // A null byte cannot appear in a path on any platform. Everything else that
+    // used to be rejected here (":" on POSIX, for example) is a legal filename
+    // character, and rejecting it made valid paths unusable.
+    if (filename.includes('\u0000')) {
       throw new Error('Filename contains invalid characters');
     }
-    
+
+    if (process.platform === 'win32' && /[<>:"|?*]/.test(filename)) {
+      throw new Error('Filename contains invalid characters');
+    }
+
     this.validateOptions(options);
+
+    this.stats = {
+      reads: 0,
+      writes: 0,
+      deletes: 0,
+      startTime: Date.now(),
+      errors: 0,
+      totalReadTime: 0,
+      totalWriteTime: 0,
+      totalDeleteTime: 0,
+      bytesRead: 0,
+      bytesWritten: 0
+    };
+
+    this.destroyed = false;
+    this.activeTransaction = null;
+    // Writes that are queued but not yet on disk. Reads consult this first so a
+    // caller always sees its own writes, and so read-modify-write helpers such
+    // as add() and push() cannot lose an update to a write still in the queue.
+    this.pendingWrites = new Map();
+    this.keyLocks = new Map();
+    this.transactionLock = Promise.resolve();
 
     this.db = new DatabaseConnection(filename, {
       keepConnectionOpen: options.keepConnectionOpen ?? true,
       timeout: options.timeout ?? 5000,
-      walMode: options.walMode ?? true
+      walMode: options.walMode ?? true,
+      onError: () => {
+        this.stats.errors++;
+      }
     });
 
     this.options = {
@@ -65,7 +103,7 @@ class QuantumDB {
       timeout: options.timeout ?? 5000
     };
 
-    this.cache = this.options.cache 
+    this.cache = this.options.cache
       ? new CacheManager({
           maxSize: this.options.cacheSize,
           ttl: this.options.cacheTTL,
@@ -89,19 +127,6 @@ class QuantumDB {
 
     this.backupManager = new BackupManager(this.db);
     this.watcherManager = new WatcherManager({ maxWatchers: 1000 });
-
-    this.stats = {
-      reads: 0,
-      writes: 0,
-      deletes: 0,
-      startTime: Date.now(),
-      errors: 0,
-      totalReadTime: 0,
-      totalWriteTime: 0,
-      totalDeleteTime: 0,
-      bytesRead: 0,
-      bytesWritten: 0
-    };
   }
 
   /**
@@ -112,38 +137,163 @@ class QuantumDB {
     const unknownOptions = Object.keys(options).filter(
       key => !allowedOptions.has(key)
     );
-    
+
     if (unknownOptions.length > 0) {
       throw new Error(`Unknown options: ${unknownOptions.join(', ')}. Allowed options: ${Array.from(allowedOptions).join(', ')}`);
     }
-    
+
+    if (options.cache !== undefined && typeof options.cache !== 'boolean') {
+      throw new TypeError('cache must be a boolean');
+    }
+
+    if (options.batch !== undefined && typeof options.batch !== 'boolean') {
+      throw new TypeError('batch must be a boolean');
+    }
+
+    if (options.keepConnectionOpen !== undefined && typeof options.keepConnectionOpen !== 'boolean') {
+      throw new TypeError('keepConnectionOpen must be a boolean');
+    }
+
+    if (options.walMode !== undefined && typeof options.walMode !== 'boolean') {
+      throw new TypeError('walMode must be a boolean');
+    }
+
     if (options.cacheSize !== undefined && (!Number.isInteger(options.cacheSize) || options.cacheSize < 1)) {
       throw new TypeError('cacheSize must be a positive integer');
     }
-    
+
     if (options.cacheTTL !== undefined && (!Number.isInteger(options.cacheTTL) || options.cacheTTL < 0)) {
       throw new TypeError('cacheTTL must be a non-negative integer');
     }
-    
+
     if (options.cacheMaxMemoryMB !== undefined && (typeof options.cacheMaxMemoryMB !== 'number' || options.cacheMaxMemoryMB <= 0)) {
       throw new TypeError('cacheMaxMemoryMB must be a positive number');
     }
-    
+
     if (options.batchSize !== undefined && (!Number.isInteger(options.batchSize) || options.batchSize < 1)) {
       throw new TypeError('batchSize must be a positive integer');
     }
-    
+
     if (options.batchDelay !== undefined && (typeof options.batchDelay !== 'number' || options.batchDelay < 0)) {
       throw new TypeError('batchDelay must be a non-negative number');
     }
-    
+
     if (options.operationTimeout !== undefined && (!Number.isInteger(options.operationTimeout) || options.operationTimeout < 1)) {
       throw new TypeError('operationTimeout must be a positive integer');
     }
-    
+
     if (options.timeout !== undefined && (!Number.isInteger(options.timeout) || options.timeout < 1)) {
       throw new TypeError('timeout must be a positive integer');
     }
+  }
+
+  /**
+   * Refuse work once the database has been closed.
+   * @private
+   */
+  assertUsable() {
+    if (this.destroyed) {
+      throw new Error('Database has been destroyed');
+    }
+  }
+
+  /**
+   * Run a read-modify-write sequence for one key without letting another one
+   * for the same key interleave with it.
+   * @private
+   */
+  async withKeyLock(key, task) {
+    const previous = this.keyLocks.get(key) || Promise.resolve();
+
+    const run = () => task().then(
+      value => ({ ok: true, value }),
+      error => ({ ok: false, error })
+    );
+
+    // Run after the previous holder whether it succeeded or failed.
+    const current = previous.then(run, run);
+    const settled = current.then(() => {}, () => {});
+    this.keyLocks.set(key, settled);
+
+    const outcome = await current;
+
+    if (this.keyLocks.get(key) === settled) {
+      this.keyLocks.delete(key);
+    }
+
+    if (!outcome.ok) {
+      throw outcome.error;
+    }
+    return outcome.value;
+  }
+
+  /**
+   * Value a watcher should report as "before" this change. Reads the queued
+   * write first, then the cache; it never goes to disk, so writes stay cheap.
+   * @private
+   */
+  peekCached(key) {
+    const queued = this.pendingWrites.get(key);
+    if (queued) {
+      return queued.operation === 'delete' ? undefined : queued.value;
+    }
+    if (this.cache && this.cache.has(key)) {
+      return this.cache.get(key);
+    }
+    return undefined;
+  }
+
+  /**
+   * Write one key without emitting a "set" event. Used by the helpers that emit
+   * their own event type.
+   * @private
+   */
+  async writeValue(key, value) {
+    if (this.activeTransaction) {
+      // The caller emits the event for this write (set, push, add, ...), so the
+      // proxy must not record a second one.
+      this.activeTransaction.suppressRecord = true;
+      try {
+        this.activeTransaction.proxy.set(key, value);
+      } finally {
+        this.activeTransaction.suppressRecord = false;
+      }
+      return;
+    }
+
+    if (this.writeBatch) {
+      const token = { operation: 'set', value };
+      this.pendingWrites.set(key, token);
+      try {
+        await this.writeBatch.add({ key, value });
+        if (this.cache) {
+          this.cache.set(key, value);
+        }
+      } finally {
+        if (this.pendingWrites.get(key) === token) {
+          this.pendingWrites.delete(key);
+        }
+      }
+      return;
+    }
+
+    await operations.set(this.db, key, value, null);
+    if (this.cache) {
+      this.cache.set(key, value);
+    }
+  }
+
+  /**
+   * Emit a change event. Events raised inside a transaction are held until the
+   * transaction commits, so a rollback never reports a change that did not happen.
+   * @private
+   */
+  notify(event, key, value, oldValue) {
+    if (this.activeTransaction) {
+      this.activeTransaction.events.push({ event, key, value, oldValue });
+      return;
+    }
+    this.watcherManager.notify(event, key, value, oldValue);
   }
 
   /**
@@ -153,9 +303,30 @@ class QuantumDB {
    * @returns {Promise<any>} Retrieved value
    */
   async get(key, defaultValue) {
+    this.assertUsable();
+
     this.stats.reads++;
-    const value = await operations.get(this.db, key, this.cache);
-    return value !== undefined ? value : defaultValue;
+    const startedAt = now();
+
+    try {
+      let value;
+
+      const queued = this.pendingWrites.get(key);
+      if (queued) {
+        validateKey(key);
+        value = queued.operation === 'delete' ? undefined : queued.value;
+      } else if (this.activeTransaction) {
+        validateKey(key);
+        value = await this.activeTransaction.proxy.get(key);
+      } else {
+        // operations.get validates the key itself.
+        value = await operations.get(this.db, key, this.cache);
+      }
+
+      return value !== undefined ? value : defaultValue;
+    } finally {
+      this.stats.totalReadTime += now() - startedAt;
+    }
   }
 
   /**
@@ -165,72 +336,69 @@ class QuantumDB {
    * @returns {Promise<void>}
    */
   async set(key, value) {
+    this.assertUsable();
+    // Validation has to happen here, before the value is queued: a queued write
+    // used to reach the storage layer without ever being checked.
+    validateKey(key);
+    validateValue(value);
+
     this.stats.writes++;
-    
-    const oldValue = this.cache ? this.cache.get(key) : undefined;
-    
-    if (this.writeBatch) {
-      return new Promise((resolve, reject) => {
-        this.writeBatch.add({ key, value })
-          .then(() => {
-            if (this.cache) {
-              this.cache.set(key, value);
-            }
-            this.watcherManager.notify('set', key, value, oldValue);
-            resolve();
-          })
-          .catch(err => reject(err));
-      });
+    const startedAt = now();
+
+    try {
+      const oldValue = this.peekCached(key);
+      await this.writeValue(key, value);
+      this.notify('set', key, value, oldValue);
+    } finally {
+      this.stats.totalWriteTime += now() - startedAt;
     }
-    
-    await operations.set(this.db, key, value, null);
-    if (this.cache) {
-      this.cache.set(key, value);
-    }
-    this.watcherManager.notify('set', key, value, oldValue);
   }
 
   async push(key, value) {
+    this.assertUsable();
+    validateKey(key);
+    validateValue(value);
+
     this.stats.writes++;
-    
-    const oldValue = await this.get(key);
-    
-    if (this.writeBatch) {
-      if (oldValue !== undefined && !Array.isArray(oldValue)) {
-        throw new NotArrayError();
-      }
-      const array = Array.isArray(oldValue) ? [...oldValue] : [];
-      array.push(value);
-      return this.set(key, array);
+    const startedAt = now();
+
+    try {
+      await this.withKeyLock(key, async () => {
+        const oldValue = await this.get(key);
+        if (oldValue !== undefined && !Array.isArray(oldValue)) {
+          throw new NotArrayError();
+        }
+        const array = oldValue === undefined ? [] : [...oldValue];
+        array.push(value);
+        await this.writeValue(key, array);
+        this.notify('push', key, value, oldValue);
+      });
+    } finally {
+      this.stats.totalWriteTime += now() - startedAt;
     }
-    
-    await operations.push(this.db, key, value, null);
-    if (this.cache) {
-      const current = await operations.get(this.db, key, null);
-      this.cache.set(key, current);
-    }
-    this.watcherManager.notify('push', key, value, oldValue);
   }
 
   async pull(key, value) {
+    this.assertUsable();
+    validateKey(key);
+    validateValue(value);
+
     this.stats.writes++;
-    
-    const oldValue = await this.get(key);
-    
-    if (this.writeBatch) {
-      if (!Array.isArray(oldValue)) {
-        throw new NotArrayError();
-      }
-      const filtered = oldValue.filter(item => item !== value);
-      return this.set(key, filtered);
+    const startedAt = now();
+
+    try {
+      await this.withKeyLock(key, async () => {
+        const oldValue = await this.get(key);
+        if (!Array.isArray(oldValue)) {
+          throw new NotArrayError();
+        }
+        const filtered = oldValue.filter(item => item !== value);
+        await this.writeValue(key, filtered);
+        this.notify('pull', key, value, oldValue);
+      });
+    } finally {
+      this.stats.totalWriteTime += now() - startedAt;
     }
-    
-    await operations.pull(this.db, key, value, null);
-    if (this.cache) {
-      const current = await operations.get(this.db, key, null);
-      this.cache.set(key, current);
-    }
-    this.watcherManager.notify('pull', key, value, oldValue);
   }
 
   /**
@@ -238,13 +406,33 @@ class QuantumDB {
    * @param {string} key Key to delete
    */
   async delete(key) {
+    this.assertUsable();
+    validateKey(key);
+
     this.stats.deletes++;
-    const oldValue = await this.get(key);
-    await operations.deleteKey(this.db, key, null);
-    if (this.cache) {
-      this.cache.delete(key);
+    const startedAt = now();
+
+    try {
+      if (this.activeTransaction) {
+        const oldValue = await this.get(key);
+        this.activeTransaction.proxy.delete(key);
+        this.notify('delete', key, undefined, oldValue);
+        return;
+      }
+
+      // A write for this key may still be in the queue; deleting first would
+      // let that write put the key back afterwards.
+      await this.flush();
+
+      const oldValue = await this.get(key);
+      await operations.deleteKey(this.db, key, null);
+      if (this.cache) {
+        this.cache.delete(key);
+      }
+      this.notify('delete', key, undefined, oldValue);
+    } finally {
+      this.stats.totalDeleteTime += now() - startedAt;
     }
-    this.watcherManager.notify('delete', key, undefined, oldValue);
   }
 
   /**
@@ -252,14 +440,37 @@ class QuantumDB {
    * @param {string[]} keys Keys to delete
    */
   async bulkDelete(keys) {
-    this.stats.deletes += keys.length;
-    await operations.bulkDelete(this.db, keys, null);
-    if (this.cache) {
-      keys.forEach(key => this.cache.delete(key));
+    this.assertUsable();
+
+    if (!Array.isArray(keys)) {
+      throw new InvalidValue('Keys must be an array');
     }
-    keys.forEach(key => {
-      this.watcherManager.notify('delete', key, undefined);
-    });
+    keys.forEach(key => validateKey(key));
+
+    this.stats.deletes += keys.length;
+    const startedAt = now();
+
+    try {
+      if (this.activeTransaction) {
+        for (const key of keys) {
+          const oldValue = await this.get(key);
+          this.activeTransaction.proxy.delete(key);
+          this.notify('delete', key, undefined, oldValue);
+        }
+        return;
+      }
+
+      await this.flush();
+      await operations.bulkDelete(this.db, keys, null);
+      if (this.cache) {
+        keys.forEach(key => this.cache.delete(key));
+      }
+      keys.forEach(key => {
+        this.notify('delete', key, undefined);
+      });
+    } finally {
+      this.stats.totalDeleteTime += now() - startedAt;
+    }
   }
 
   /**
@@ -267,20 +478,53 @@ class QuantumDB {
    * @param {Array<{key: string, value: any}>} entries Entries to set
    */
   async bulkSet(entries) {
+    this.assertUsable();
+
     if (!Array.isArray(entries)) {
       throw new TypeError('Entries must be an array');
     }
-    this.stats.writes += entries.length;
-    
-    await operations.bulkSet(this.db, entries, null);
-    if (this.cache) {
-      entries.forEach(({ key, value }) => {
-        this.cache.set(key, value);
+
+    if (this.activeTransaction) {
+      entries.forEach(entry => {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+          throw new InvalidValue('Each entry must be an object with key and value');
+        }
+        if (entry.value === undefined) {
+          throw new InvalidValue('Each entry must have key and value');
+        }
+        validateKey(entry.key);
+        validateValue(entry.value);
       });
     }
-    entries.forEach(({ key, value }) => {
-      this.watcherManager.notify('set', key, value);
-    });
+
+    this.stats.writes += entries.length;
+    const startedAt = now();
+
+    try {
+      if (this.activeTransaction) {
+        for (const { key, value } of entries) {
+          const oldValue = this.peekCached(key);
+          this.activeTransaction.proxy.set(key, value);
+          this.notify('set', key, value, oldValue);
+        }
+        return;
+      }
+
+      // Flush first so queued writes for these keys cannot land after the bulk
+      // write and silently win.
+      await this.flush();
+      await operations.bulkSet(this.db, entries, null);
+      if (this.cache) {
+        entries.forEach(({ key, value }) => {
+          this.cache.set(key, value);
+        });
+      }
+      entries.forEach(({ key, value }) => {
+        this.notify('set', key, value);
+      });
+    } finally {
+      this.stats.totalWriteTime += now() - startedAt;
+    }
   }
 
   /**
@@ -288,20 +532,45 @@ class QuantumDB {
    * @returns {Promise<Array<{key: string, value: any}>>} All entries
    */
   async getAll() {
+    this.assertUsable();
+    await this.flush();
     this.stats.reads++;
-    return operations.getAll(this.db);
+    const startedAt = now();
+    try {
+      return await operations.getAll(this.db);
+    } finally {
+      this.stats.totalReadTime += now() - startedAt;
+    }
   }
 
   /**
    * Clear all data
    */
   async clear() {
+    this.assertUsable();
+
     this.stats.deletes++;
-    await operations.clearAll(this.db, null);
-    if (this.cache) {
-      this.cache.clear();
+    const startedAt = now();
+
+    try {
+      if (this.activeTransaction) {
+        const keys = this.activeTransaction.allKeys();
+        for (const key of keys) {
+          this.activeTransaction.proxy.delete(key);
+        }
+        this.notify('clear', '*');
+        return;
+      }
+
+      await this.flush();
+      await operations.clearAll(this.db, null);
+      if (this.cache) {
+        this.cache.clear();
+      }
+      this.notify('clear', '*');
+    } finally {
+      this.stats.totalDeleteTime += now() - startedAt;
     }
-    this.watcherManager.notify('clear', '*');
   }
 
   /**
@@ -311,22 +580,29 @@ class QuantumDB {
    * @returns {Promise<number>} New value
    */
   async add(key, amount = 1) {
+    this.assertUsable();
+    validateKey(key);
+    if (typeof amount !== 'number' || !Number.isFinite(amount)) {
+      throw new InvalidNumberError('Amount must be a finite number');
+    }
+
     this.stats.writes++;
-    
-    if (this.writeBatch) {
-      const current = await this.get(key);
-      const newValue = (current || 0) + amount;
-      await this.set(key, newValue);
-      return newValue;
+    const startedAt = now();
+
+    try {
+      return await this.withKeyLock(key, async () => {
+        const current = await this.get(key);
+        if (current !== undefined && typeof current !== 'number') {
+          throw new InvalidNumberError('Current value must be a number');
+        }
+        const newValue = (current === undefined ? 0 : current) + amount;
+        await this.writeValue(key, newValue);
+        this.notify('add', key, newValue, current);
+        return newValue;
+      });
+    } finally {
+      this.stats.totalWriteTime += now() - startedAt;
     }
-    
-    const oldValue = await this.get(key);
-    const newValue = await operations.add(this.db, key, amount, null);
-    if (this.cache) {
-      this.cache.set(key, newValue);
-    }
-    this.watcherManager.notify('add', key, newValue, oldValue);
-    return newValue;
   }
 
   /**
@@ -336,22 +612,29 @@ class QuantumDB {
    * @returns {Promise<number>} New value
    */
   async subtract(key, amount = 1) {
+    this.assertUsable();
+    validateKey(key);
+    if (typeof amount !== 'number' || !Number.isFinite(amount)) {
+      throw new InvalidNumberError('Amount must be a finite number');
+    }
+
     this.stats.writes++;
-    
-    if (this.writeBatch) {
-      const current = await this.get(key);
-      const newValue = (current || 0) - amount;
-      await this.set(key, newValue);
-      return newValue;
+    const startedAt = now();
+
+    try {
+      return await this.withKeyLock(key, async () => {
+        const current = await this.get(key);
+        if (current !== undefined && typeof current !== 'number') {
+          throw new InvalidNumberError('Current value must be a number');
+        }
+        const newValue = (current === undefined ? 0 : current) - amount;
+        await this.writeValue(key, newValue);
+        this.notify('subtract', key, newValue, current);
+        return newValue;
+      });
+    } finally {
+      this.stats.totalWriteTime += now() - startedAt;
     }
-    
-    const oldValue = await this.get(key);
-    const newValue = await operations.subtract(this.db, key, amount, null);
-    if (this.cache) {
-      this.cache.set(key, newValue);
-    }
-    this.watcherManager.notify('subtract', key, newValue, oldValue);
-    return newValue;
   }
 
   /**
@@ -360,6 +643,18 @@ class QuantumDB {
    * @returns {Promise<boolean>} True if key exists
    */
   async has(key) {
+    this.assertUsable();
+    validateKey(key);
+
+    const queued = this.pendingWrites.get(key);
+    if (queued) {
+      return queued.operation !== 'delete';
+    }
+
+    if (this.activeTransaction) {
+      return (await this.activeTransaction.proxy.get(key)) !== undefined;
+    }
+
     return operations.has(this.db, key, this.cache);
   }
 
@@ -369,6 +664,8 @@ class QuantumDB {
    * @returns {Promise<string[]>} Matching keys
    */
   async findKeys(pattern) {
+    this.assertUsable();
+    await this.flush();
     return operations.findKeys(this.db, pattern);
   }
 
@@ -378,6 +675,8 @@ class QuantumDB {
    * @returns {Promise<string[]>} Matching keys
    */
   async startsWith(prefix) {
+    this.assertUsable();
+    await this.flush();
     return operations.startsWith(this.db, prefix);
   }
 
@@ -386,12 +685,16 @@ class QuantumDB {
    * @returns {AsyncGenerator<{key: string, value: any}>} Entry generator
    */
   async *stream() {
+    this.assertUsable();
+    await this.flush();
     for await (const entry of operations.streamAll(this.db)) {
       yield entry;
     }
   }
 
   async transaction(callback) {
+    this.assertUsable();
+
     if (typeof callback !== 'function') {
       throw new TypeError('Callback must be a function');
     }
@@ -400,87 +703,154 @@ class QuantumDB {
       throw new TransactionError('Transactions are only supported with SQLite backend');
     }
 
+    // A transaction started from inside another one joins it instead of opening
+    // a second BEGIN, which SQLite rejects and which used to leave the outer
+    // transaction unusable.
+    if (this.activeTransaction) {
+      return callback(this.activeTransaction.proxy);
+    }
+
+    // Only one transaction can be open on the connection at a time, so a second
+    // caller waits instead of racing into a second BEGIN.
+    const run = () => this.runTransaction(callback);
+    const current = this.transactionLock.then(run, run);
+    this.transactionLock = current.then(() => {}, () => {});
+    return current;
+  }
+
+  async runTransaction(callback) {
     if (this.writeBatch) {
       await this.writeBatch.flush();
     }
 
     await this.db.connect();
     const sqlDb = this.db.db;
-    
+
     if (!sqlDb) {
       throw new TransactionError('Database connection not available');
     }
 
-    const stmtCache = this.createStatementCache(sqlDb);
     const modifiedKeys = new Map();
     const cacheBackup = new Map();
 
-    sqlDb.prepare('BEGIN IMMEDIATE').run();
-    
-    const txProxy = this.createTransactionProxy(stmtCache, modifiedKeys, cacheBackup);
+    let stmtCache;
+    try {
+      stmtCache = this.createStatementCache(sqlDb);
+      sqlDb.prepare('BEGIN IMMEDIATE').run();
+    } catch (error) {
+      throw new TransactionError(this.redactError(error.message), { cause: error });
+    }
+
+    const context = {
+      proxy: null,
+      events: [],
+      suppressRecord: false,
+      allKeys: () => stmtCache.keys.all().map(row => row.key)
+    };
+    context.proxy = this.createTransactionProxy(stmtCache, modifiedKeys, cacheBackup, context);
+
+    this.activeTransaction = context;
+    let began = true;
 
     try {
-      const result = await Promise.resolve(callback(txProxy));
+      const result = await Promise.resolve(callback(context.proxy));
+
       sqlDb.prepare('COMMIT').run();
-      
+      began = false;
+      this.activeTransaction = null;
+
       this.applyCacheUpdates(modifiedKeys);
-      
+      context.events.forEach(({ event, key, value, oldValue }) => {
+        this.watcherManager.notify(event, key, value, oldValue);
+      });
+
       return result;
     } catch (error) {
-      sqlDb.prepare('ROLLBACK').run();
+      this.activeTransaction = null;
+
+      if (began) {
+        try {
+          sqlDb.prepare('ROLLBACK').run();
+        } catch (rollbackError) {
+          // The original failure is the one worth reporting; a rollback that
+          // cannot run must not replace it.
+          const { defaultLogger } = require('./utils/logger');
+          defaultLogger.error('Transaction rollback failed:', this.redactError(rollbackError.message));
+        }
+      }
+
       this.restoreCacheBackup(cacheBackup);
-      throw new TransactionError(error.message);
+
+      if (error instanceof TransactionError) {
+        throw error;
+      }
+      throw new TransactionError(this.redactError(error && error.message ? error.message : String(error)), { cause: error });
     }
+  }
+
+  /**
+   * Strip filesystem paths out of an error message before it is rethrown.
+   * @private
+   */
+  redactError(message) {
+    return redactPaths(message, [this.db.filePath]);
   }
 
   createStatementCache(sqlDb) {
     return {
       select: sqlDb.prepare('SELECT value FROM data WHERE key = ?'),
       insert: sqlDb.prepare('INSERT OR REPLACE INTO data (key, value) VALUES (?, ?)'),
-      delete: sqlDb.prepare('DELETE FROM data WHERE key = ?')
+      delete: sqlDb.prepare('DELETE FROM data WHERE key = ?'),
+      keys: sqlDb.prepare('SELECT key FROM data')
     };
   }
 
-  createTransactionProxy(stmtCache, modifiedKeys, cacheBackup) {
+  createTransactionProxy(stmtCache, modifiedKeys, cacheBackup, context) {
+    const rememberCache = (key) => {
+      if (this.cache && !cacheBackup.has(key)) {
+        const oldValue = this.cache.get(key);
+        cacheBackup.set(key, { exists: oldValue !== undefined, value: oldValue });
+      }
+    };
+
     return {
       get: async (key) => {
+        validateKey(key);
         const row = stmtCache.select.get(key);
         if (!row) return undefined;
-        const Serializer = require('./utils/serializer');
         return Serializer.deserialize(row.value);
       },
       set: (key, value) => {
-        const { validateKey, validateValue } = require('./utils/helpers');
         validateKey(key);
         validateValue(value);
-        
-        if (this.cache && !cacheBackup.has(key)) {
-          const oldValue = this.cache.get(key);
-          cacheBackup.set(key, { exists: oldValue !== undefined, value: oldValue });
-        }
-        
-        const Serializer = require('./utils/serializer');
+
+        rememberCache(key);
+
         stmtCache.insert.run(key, Serializer.serialize(value));
         modifiedKeys.set(key, { operation: 'set', value });
+
+        if (context && !context.suppressRecord) {
+          context.events.push({ event: 'set', key, value, oldValue: undefined });
+        }
       },
       delete: (key) => {
-        const { validateKey } = require('./utils/helpers');
         validateKey(key);
-        
-        if (this.cache && !cacheBackup.has(key)) {
-          const oldValue = this.cache.get(key);
-          cacheBackup.set(key, { exists: oldValue !== undefined, value: oldValue });
-        }
-        
+
+        rememberCache(key);
+
         stmtCache.delete.run(key);
         modifiedKeys.set(key, { operation: 'delete' });
+
+        if (context && !context.suppressRecord) {
+          context.events.push({ event: 'delete', key, value: undefined, oldValue: undefined });
+        }
       }
     };
   }
 
   applyCacheUpdates(modifiedKeys) {
     if (!this.cache) return;
-    
+
     for (const [key, data] of modifiedKeys) {
       if (data.operation === 'set') {
         this.cache.set(key, data.value);
@@ -492,7 +862,7 @@ class QuantumDB {
 
   restoreCacheBackup(cacheBackup) {
     if (!this.cache) return;
-    
+
     for (const [key, backup] of cacheBackup) {
       if (backup.exists) {
         this.cache.set(key, backup.value);
@@ -509,6 +879,7 @@ class QuantumDB {
    * @returns {number} Watcher ID
    */
   watch(pattern, callback) {
+    this.assertUsable();
     return this.watcherManager.watch(pattern, callback);
   }
 
@@ -545,6 +916,7 @@ class QuantumDB {
    * @returns {Promise<Object>} Backup metadata
    */
   async backup(backupPath) {
+    this.assertUsable();
     if (this.writeBatch) {
       await this.writeBatch.flush();
     }
@@ -559,16 +931,22 @@ class QuantumDB {
    * @returns {Promise<Object>} Restore metadata
    */
   async restore(backupPath, options) {
+    this.assertUsable();
+
+    if (this.activeTransaction) {
+      throw new TransactionError('restore() cannot run inside a transaction');
+    }
+
     if (this.writeBatch) {
       await this.writeBatch.flush();
     }
-    
+
     const result = await this.backupManager.restore(backupPath, options);
-    
+
     if (this.cache) {
       this.cache.clear();
     }
-    
+
     return result;
   }
 
@@ -578,6 +956,7 @@ class QuantumDB {
    * @returns {Promise<Array>} List of backup metadata
    */
   async listBackups(backupDir) {
+    this.assertUsable();
     return this.backupManager.listBackups(backupDir);
   }
 
@@ -586,13 +965,14 @@ class QuantumDB {
    * @param {Array<string>|string} patterns Key patterns to warm
    */
   async warmCache(patterns) {
+    this.assertUsable();
     if (!this.cache) return;
 
-    if (patterns !== null && patterns !== undefined && 
+    if (patterns !== null && patterns !== undefined &&
         typeof patterns !== 'string' && !Array.isArray(patterns)) {
       throw new TypeError('Patterns must be a string, array, or null/undefined');
     }
-    
+
     if (Array.isArray(patterns)) {
       for (const pattern of patterns) {
         if (typeof pattern !== 'string' && !(pattern instanceof RegExp)) {
@@ -606,12 +986,12 @@ class QuantumDB {
     }
 
     await this.db.connect();
-    const allData = !this.db.isJSON && this.db.db 
+    const allData = !this.db.isJSON && this.db.db && !this.activeTransaction
       ? await this.readDataWithTransaction()
       : await this.db.readData();
-    
+
     const entries = Object.entries(allData);
-    
+
     if (!patterns) {
       const toCache = entries.slice(0, this.options.cacheSize);
       toCache.forEach(([key, value]) => {
@@ -634,15 +1014,23 @@ class QuantumDB {
     sqlDb.prepare('BEGIN DEFERRED').run();
     try {
       const rows = sqlDb.prepare('SELECT key, value FROM data').all();
-      const data = {};
-      const Serializer = require('./utils/serializer');
+      const data = Object.create(null);
+      const { ReadError } = require('./utils/errors');
       rows.forEach(row => {
-        data[row.key] = Serializer.deserialize(row.value);
+        try {
+          data[row.key] = Serializer.deserialize(row.value);
+        } catch (error) {
+          throw new ReadError(`Stored value for key "${row.key}" could not be read: ${error.message}`, { cause: error });
+        }
       });
       sqlDb.prepare('COMMIT').run();
       return data;
     } catch (error) {
-      sqlDb.prepare('ROLLBACK').run();
+      try {
+        sqlDb.prepare('ROLLBACK').run();
+      } catch (rollbackError) {
+        // Nothing left to roll back; the read error is the useful one.
+      }
       throw error;
     }
   }
@@ -656,6 +1044,9 @@ class QuantumDB {
     if (typeof pattern === 'string' && pattern.includes('*')) {
       const regexPattern = pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
       return new RegExp(`^${regexPattern}$`);
+    }
+    if (pattern instanceof RegExp && (pattern.global || pattern.sticky)) {
+      return new RegExp(pattern.source, pattern.flags.replace(/[gy]/g, ''));
     }
     return pattern;
   }
@@ -684,6 +1075,7 @@ class QuantumDB {
    * @returns {QueryBuilder} Query builder instance
    */
   query() {
+    this.assertUsable();
     return new QueryBuilder(this);
   }
 
@@ -706,7 +1098,7 @@ class QuantumDB {
     const avgReadTime = this.stats.reads > 0 ? (this.stats.totalReadTime / this.stats.reads).toFixed(2) : 0;
     const avgWriteTime = this.stats.writes > 0 ? (this.stats.totalWriteTime / this.stats.writes).toFixed(2) : 0;
     const avgDeleteTime = this.stats.deletes > 0 ? (this.stats.totalDeleteTime / this.stats.deletes).toFixed(2) : 0;
-    
+
     return {
       reads: this.stats.reads,
       writes: this.stats.writes,
@@ -720,9 +1112,9 @@ class QuantumDB {
         avgReadTimeMs: parseFloat(avgReadTime),
         avgWriteTimeMs: parseFloat(avgWriteTime),
         avgDeleteTimeMs: parseFloat(avgDeleteTime),
-        totalReadTimeMs: this.stats.totalReadTime,
-        totalWriteTimeMs: this.stats.totalWriteTime,
-        totalDeleteTimeMs: this.stats.totalDeleteTime
+        totalReadTimeMs: parseFloat(this.stats.totalReadTime.toFixed(3)),
+        totalWriteTimeMs: parseFloat(this.stats.totalWriteTime.toFixed(3)),
+        totalDeleteTimeMs: parseFloat(this.stats.totalDeleteTime.toFixed(3))
       },
       throughput: {
         bytesRead: this.stats.bytesRead,
@@ -769,22 +1161,42 @@ class QuantumDB {
    * @param {boolean} [options.flush=true] Flush pending operations before destroy
    */
   async destroy(options = {}) {
-    const shouldFlush = options.flush !== false;
+    if (this.destroyed) {
+      return;
+    }
+    this.destroyed = true;
 
-    if (this.writeBatch) {
-      if (shouldFlush) {
-        await this.writeBatch.flush();
-      } else {
-        this.writeBatch.clear();
+    const shouldFlush = !options || options.flush !== false;
+    let flushError = null;
+
+    try {
+      if (this.writeBatch) {
+        if (shouldFlush) {
+          try {
+            await this.writeBatch.flush();
+          } catch (error) {
+            flushError = error;
+          }
+        }
+        // Anything still queued is rejected rather than left pending forever.
+        this.writeBatch.close(new Error('Database was destroyed before the operation was written'));
       }
-    }
-    
-    if (this.cache) {
-      this.cache.destroy();
+
+      this.pendingWrites.clear();
+
+      if (this.cache) {
+        this.cache.destroy();
+      }
+
+      this.watcherManager.clearWatchers();
+      await this.db.destroy();
+    } finally {
+      this.activeTransaction = null;
     }
 
-    this.watcherManager.clearWatchers();
-    await this.db.destroy();
+    if (flushError) {
+      throw flushError;
+    }
   }
 }
 

@@ -1,8 +1,17 @@
 const fs = require('fs').promises;
 const path = require('path');
+const crypto = require('crypto');
 const { WriteError, ReadError } = require('../utils/errors');
+const { validateKey, validateValue, redactPaths } = require('../utils/helpers');
 const { defaultLogger } = require('../utils/logger');
+const Serializer = require('../utils/serializer');
+const { readBackupStream } = require('../utils/jsonstream');
 const { version } = require('../../package.json');
+
+const maxDirectLoadMb = 100;
+const headerReadBytes = 64 * 1024;
+const restoreChunkSize = 500;
+const versionPattern = /^\d+\.\d+\.\d+/;
 
 class BackupManager {
   /**
@@ -13,51 +22,107 @@ class BackupManager {
     this.db = db;
   }
 
-  async createBackup(backupPath) {
-    let writeStream = null;
-    try {
-      const resolvedPath = path.resolve(backupPath);
-      const backupDir = path.dirname(resolvedPath);
-      
-      await fs.mkdir(backupDir, { recursive: true });
-      
-      writeStream = require('fs').createWriteStream(resolvedPath);
-      
-      const metadata = {
-        version,
-        timestamp: new Date().toISOString(),
-        entries: 0
-      };
-      
-      writeStream.write('{\n');
-      writeStream.write(`  "version": "${metadata.version}",\n`);
-      writeStream.write(`  "timestamp": "${metadata.timestamp}",\n`);
-      writeStream.write('  "data": {\n');
-      
-      let isFirst = true;
-      for await (const { key, value } of this.db.streamEntries()) {
-        if (!isFirst) {
-          writeStream.write(',\n');
-        }
-        writeStream.write(`    ${JSON.stringify(key)}: ${JSON.stringify(value)}`);
-        metadata.entries++;
-        isFirst = false;
-      }
-      
-      writeStream.write('\n  },\n');
-      writeStream.write(`  "entries": ${metadata.entries}\n`);
-      writeStream.write('}\n');
-      
-      await new Promise((resolve, reject) => {
-        writeStream.on('finish', resolve);
-        writeStream.on('error', reject);
-        writeStream.end();
-      });
+  redact(message) {
+    return redactPaths(message, [this.db.filePath, path.dirname(this.db.filePath)]);
+  }
 
-      await this.setBackupPermissionsSafe(resolvedPath);
+  /**
+   * Write a backup, then read it back and compare it against what was written
+   * before it is given the final name. A backup that silently truncated is
+   * worse than no backup at all, so an unverified copy is deleted, not kept.
+   * @param {string} backupPath Destination path
+   * @returns {Promise<Object>} Backup metadata
+   */
+  async createBackup(backupPath) {
+    if (typeof backupPath !== 'string' || !backupPath.trim()) {
+      throw new WriteError('Backup path must be a non-empty string');
+    }
+
+    const resolvedPath = path.resolve(backupPath);
+
+    // Writing a backup over the database itself would replace the live data with
+    // a copy of it and leave the database unusable.
+    if (resolvedPath === this.db.filePath) {
+      throw new WriteError('Backup path must not be the database file');
+    }
+
+    const backupDir = path.dirname(resolvedPath);
+    const tempPath = `${resolvedPath}.${process.pid}.${Date.now().toString(36)}.tmp`;
+    const checksum = crypto.createHash('sha256');
+    const metadata = {
+      version,
+      timestamp: new Date().toISOString(),
+      entries: 0
+    };
+
+    let handle = null;
+
+    try {
+      await fs.mkdir(backupDir, { recursive: true });
+
+      handle = await fs.open(tempPath, 'w', 0o600);
+
+      // Entries are written through a small buffer: one syscall per entry made
+      // backing up a large database several times slower than it needs to be.
+      const flushThreshold = 64 * 1024;
+      let buffer = '';
+
+      const write = async (text) => {
+        buffer += text;
+        if (buffer.length >= flushThreshold) {
+          const chunk = buffer;
+          buffer = '';
+          await handle.write(chunk, null, 'utf8');
+        }
+      };
+
+      const flushBuffer = async () => {
+        if (buffer.length > 0) {
+          const chunk = buffer;
+          buffer = '';
+          await handle.write(chunk, null, 'utf8');
+        }
+      };
+
+      await write('{\n');
+      await write(`  "version": ${JSON.stringify(metadata.version)},\n`);
+      await write(`  "timestamp": ${JSON.stringify(metadata.timestamp)},\n`);
+      await write('  "data": {\n');
+
+      for await (const { key, value } of this.db.streamEntries()) {
+        const raw = JSON.stringify(Serializer.toStorable(value));
+
+        if (typeof raw !== 'string') {
+          throw new Error(`Value for key "${key}" could not be encoded`);
+        }
+
+        checksum.update(key);
+        checksum.update('\u0000');
+        checksum.update(raw);
+        checksum.update('\u0000');
+
+        await write(`${metadata.entries === 0 ? '' : ',\n'}    ${JSON.stringify(key)}: ${raw}`);
+        metadata.entries++;
+      }
+
+      await write('\n  },\n');
+      await write(`  "entries": ${metadata.entries}\n`);
+      await write('}\n');
+
+      await flushBuffer();
+      await handle.sync();
+      await handle.close();
+      handle = null;
+
+      await this.setBackupPermissionsSafe(tempPath);
+
+      const expectedDigest = checksum.digest('hex');
+      await this.verifyBackup(tempPath, metadata.entries, expectedDigest);
+
+      await fs.rename(tempPath, resolvedPath);
 
       const stats = await fs.stat(resolvedPath);
-      
+
       return {
         path: resolvedPath,
         entries: metadata.entries,
@@ -65,10 +130,60 @@ class BackupManager {
         size: stats.size
       };
     } catch (error) {
-      if (writeStream) {
-        writeStream.destroy();
+      if (handle) {
+        try {
+          await handle.close();
+        } catch (closeError) {
+          // The temporary file is removed below either way.
+        }
       }
-      throw new WriteError(`Backup failed: ${error.message}`);
+
+      // A half-written file must never sit at the backup path.
+      await fs.unlink(tempPath).catch(() => {});
+
+      if (error instanceof WriteError) throw error;
+      throw new WriteError(`Backup failed: ${this.redact(error.message)}`, { cause: error });
+    }
+  }
+
+  /**
+   * Read the finished backup back and confirm it contains exactly what was
+   * written: same entry count, same bytes for every key and value.
+   * @param {string} filePath Path of the backup to verify
+   * @param {number} expectedEntries Entry count written
+   * @param {string} expectedDigest Checksum of the entries that were written
+   */
+  async verifyBackup(filePath, expectedEntries, expectedDigest) {
+    const checksum = crypto.createHash('sha256');
+    let count = 0;
+
+    const { createReadStream } = require('fs');
+    const stream = createReadStream(filePath, { encoding: 'utf8', highWaterMark: 1024 * 1024 });
+    stream.on('error', () => {});
+
+    let header;
+    try {
+      header = await readBackupStream(stream, (key, rawValue) => {
+        checksum.update(key);
+        checksum.update('\u0000');
+        checksum.update(rawValue);
+        checksum.update('\u0000');
+        count++;
+      });
+    } catch (error) {
+      throw new WriteError(`Backup verification failed: ${this.redact(error.message)}`, { cause: error });
+    }
+
+    if (header.entries !== expectedEntries || count !== expectedEntries) {
+      throw new WriteError(`Backup verification failed: expected ${expectedEntries} entries, the file contains ${count}`);
+    }
+
+    if (header.version !== version) {
+      throw new WriteError('Backup verification failed: version field does not match');
+    }
+
+    if (checksum.digest('hex') !== expectedDigest) {
+      throw new WriteError('Backup verification failed: the file does not match the data that was written');
     }
   }
 
@@ -76,163 +191,287 @@ class BackupManager {
     if (process.platform === 'win32') {
       return;
     }
-    
+
     try {
-      await require('fs').promises.chmod(filePath, 0o600);
+      await fs.chmod(filePath, 0o600);
     } catch (error) {
-      defaultLogger.warn(`Could not set backup file permissions (non-fatal): ${error.message}`);
+      defaultLogger.warn(`Could not set backup file permissions (non-fatal): ${this.redact(error.message)}`);
     }
   }
 
   async restore(backupPath, options = {}) {
-    const timeout = options.timeout || 300000;
-    
-    const restorePromise = this.performRestore(backupPath, options);
-    
-    if (timeout > 0) {
-      const timeoutPromise = new Promise((_, reject) => {
-        setTimeout(() => {
-          reject(new ReadError(`Restore operation timed out after ${timeout}ms`));
-        }, timeout);
-      });
-      
-      return Promise.race([restorePromise, timeoutPromise]);
+    const timeout = options.timeout === undefined ? 300000 : options.timeout;
+
+    if (typeof backupPath !== 'string' || !backupPath.trim()) {
+      throw new ReadError('Backup path must be a non-empty string');
     }
-    
-    return restorePromise;
+
+    const work = this.performRestore(backupPath, options || {});
+
+    if (!(typeof timeout === 'number' && timeout > 0)) {
+      return work;
+    }
+
+    let timer = null;
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        reject(new ReadError(`Restore operation timed out after ${timeout}ms`));
+      }, timeout);
+    });
+
+    try {
+      return await Promise.race([work, timeoutPromise]);
+    } finally {
+      if (timer) {
+        clearTimeout(timer);
+      }
+      // The losing promise must not surface as an unhandled rejection.
+      work.catch(() => {});
+    }
   }
 
   async performRestore(backupPath, options) {
+    const resolvedPath = path.resolve(backupPath);
+
+    let stats;
     try {
-      const resolvedPath = path.resolve(backupPath);
-      const stats = await fs.stat(resolvedPath);
-      const maxDirectLoadMb = 100;
-      
-      if (stats.size > maxDirectLoadMb * 1024 * 1024) {
-        return await this.restoreStreaming(resolvedPath, options);
+      stats = await fs.stat(resolvedPath);
+    } catch (error) {
+      throw new ReadError(`Backup file could not be read: ${this.redact(error.message)}`, { cause: error });
+    }
+
+    if (!stats.isFile()) {
+      throw new ReadError('Backup path is not a file');
+    }
+
+    if (stats.size === 0) {
+      throw new ReadError('Backup file is empty');
+    }
+
+    if (stats.size > maxDirectLoadMb * 1024 * 1024) {
+      return await this.restoreStreaming(resolvedPath, options);
+    }
+
+    let content;
+    try {
+      content = await fs.readFile(resolvedPath, 'utf8');
+    } catch (error) {
+      throw new ReadError(`Backup file could not be read: ${this.redact(error.message)}`, { cause: error });
+    }
+
+    let backup;
+    try {
+      backup = JSON.parse(content);
+    } catch (error) {
+      throw new ReadError('Backup file is not valid JSON');
+    }
+
+    this.validateBackupFormat(backup);
+
+    const restored = this.collectEntries(backup.data);
+
+    let dataToRestore = restored;
+
+    if (options.merge) {
+      let existingData;
+      try {
+        existingData = await this.db.readData();
+      } catch (error) {
+        throw new ReadError(`Restore failed: ${this.redact(error.message)}`, { cause: error });
       }
-      
-      const content = await fs.readFile(resolvedPath, 'utf8');
-      const backup = JSON.parse(content);
+      dataToRestore = Object.assign(Object.create(null), existingData, restored);
+    }
 
-      this.validateBackupFormat(backup);
-      
-      let dataToRestore = backup.data;
-
-      if (options.merge) {
-        const existingData = await this.db.readData();
-        dataToRestore = { ...existingData, ...backup.data };
-      }
-
+    try {
       await this.db.writeData(dataToRestore);
+    } catch (error) {
+      if (error instanceof ReadError || error instanceof WriteError) throw error;
+      throw new ReadError(`Restore failed: ${this.redact(error.message)}`, { cause: error });
+    }
+
+    return {
+      entries: Object.keys(dataToRestore).length,
+      backupVersion: backup.version,
+      backupTimestamp: backup.timestamp,
+      merged: options.merge || false
+    };
+  }
+
+  /**
+   * Turn a backup "data" object into a prototype-less map of real values.
+   * @private
+   */
+  collectEntries(data) {
+    const result = Object.create(null);
+    for (const key of Object.keys(data)) {
+      validateKey(key);
+      const value = Serializer.fromStorable(data[key]);
+      validateValue(value);
+      result[key] = value;
+    }
+    return result;
+  }
+
+  /**
+   * Restore a backup that is too large to load into memory.
+   *
+   * The file is parsed incrementally and entries are written in chunks. On the
+   * SQLite backend the whole restore runs inside one transaction, so a
+   * malformed entry anywhere in the file leaves the database untouched.
+   * @private
+   */
+  async restoreStreaming(backupPath, options) {
+    const { createReadStream } = require('fs');
+    const stream = createReadStream(backupPath, { encoding: 'utf8', highWaterMark: 1024 * 1024 });
+    stream.on('error', () => {});
+
+    const isSQLite = !this.db.isJSON;
+    let begun = false;
+    let staging = null;
+    let chunk = [];
+    let total = 0;
+
+    if (isSQLite) {
+      await this.db.connect();
+      if (!this.db.db) {
+        throw new ReadError('Restore failed: database connection not available');
+      }
+      this.db.db.prepare('BEGIN IMMEDIATE').run();
+      begun = true;
+      if (!options.merge) {
+        this.db.db.exec('DELETE FROM data');
+      }
+    } else {
+      staging = options.merge ? await this.db.readData() : Object.create(null);
+    }
+
+    const flushChunk = async () => {
+      if (chunk.length === 0) return;
+      const batch = chunk;
+      chunk = [];
+      if (isSQLite) {
+        const stmt = this.db.db.prepare('INSERT OR REPLACE INTO data (key, value) VALUES (?, ?)');
+        for (const entry of batch) {
+          stmt.run(entry.key, Serializer.serialize(entry.value));
+        }
+      } else {
+        for (const entry of batch) {
+          staging[entry.key] = entry.value;
+        }
+      }
+    };
+
+    try {
+      const header = await readBackupStream(stream, async (key, rawValue) => {
+        validateKey(key);
+
+        let parsed;
+        try {
+          parsed = JSON.parse(rawValue);
+        } catch (error) {
+          throw new ReadError(`Backup entry "${key}" is not valid JSON`);
+        }
+
+        const value = Serializer.fromStorable(parsed);
+        validateValue(value);
+
+        chunk.push({ key, value });
+        total++;
+
+        if (chunk.length >= restoreChunkSize) {
+          await flushChunk();
+        }
+      });
+
+      if (typeof header.version !== 'string' || !versionPattern.test(header.version)) {
+        throw new ReadError(`Invalid version format: ${header.version}`);
+      }
+
+      if (typeof header.timestamp !== 'string' || isNaN(Date.parse(header.timestamp))) {
+        throw new ReadError(`Invalid timestamp format: ${header.timestamp}`);
+      }
+
+      if (header.entries !== null && header.entries !== total) {
+        throw new ReadError(`Entries mismatch: expected ${header.entries}, found ${total}`);
+      }
+
+      await flushChunk();
+
+      if (isSQLite) {
+        this.db.db.prepare('COMMIT').run();
+        begun = false;
+      } else {
+        await this.db.writeData(staging);
+      }
+
+      let finalCount = total;
+      if (options.merge) {
+        finalCount = isSQLite
+          ? this.db.db.prepare('SELECT COUNT(*) AS total FROM data').get().total
+          : Object.keys(staging).length;
+      }
 
       return {
-        entries: Object.keys(dataToRestore).length,
-        backupVersion: backup.version,
-        backupTimestamp: backup.timestamp,
+        entries: finalCount,
+        backupVersion: header.version,
+        backupTimestamp: header.timestamp,
         merged: options.merge || false
       };
     } catch (error) {
-      throw new ReadError(`Restore failed: ${error.message}`);
-    }
-  }
-
-  async restoreStreaming(backupPath, options) {
-    const { createReadStream } = require('fs');
-    const { pipeline } = require('stream/promises');
-    
-    return new Promise((resolve, reject) => {
-      let buffer = '';
-      let inData = false;
-      const entries = [];
-      const stream = createReadStream(backupPath, { encoding: 'utf8' });
-      
-      stream.on('data', (chunk) => {
-        buffer += chunk;
-        const lines = buffer.split('\n');
-        buffer = lines.pop();
-        
-        for (const line of lines) {
-          if (line.includes('"data":')) {
-            inData = true;
-            continue;
-          }
-          if (inData && line.trim().startsWith('"')) {
-            try {
-              const match = line.match(/"([^"]+)":\s*(.+),?$/);
-              if (match) {
-                const [, key, valueStr] = match;
-                const value = JSON.parse(valueStr.replace(/,$/, ''));
-                entries.push({ key, value });
-              }
-            } catch (e) {
-              defaultLogger.warn(`Failed to parse line: ${e.message}`);
-            }
-          }
-        }
-      });
-      
-      stream.on('end', async () => {
+      if (begun) {
         try {
-          let dataToRestore = {};
-          entries.forEach(({ key, value }) => {
-            dataToRestore[key] = value;
-          });
-          
-          if (options.merge) {
-            const existingData = await this.db.readData();
-            dataToRestore = { ...existingData, ...dataToRestore };
-          }
-          
-          await this.db.writeData(dataToRestore);
-          
-          resolve({
-            entries: Object.keys(dataToRestore).length,
-            backupVersion: 'streaming',
-            backupTimestamp: new Date().toISOString(),
-            merged: options.merge || false
-          });
-        } catch (error) {
-          reject(error);
+          this.db.db.prepare('ROLLBACK').run();
+        } catch (rollbackError) {
+          defaultLogger.error('Restore rollback failed:', this.redact(rollbackError.message));
         }
-      });
-      
-      stream.on('error', reject);
-    });
+      }
+      if (error instanceof ReadError) throw error;
+      throw new ReadError(`Restore failed: ${this.redact(error.message)}`, { cause: error });
+    } finally {
+      if (typeof stream.destroy === 'function' && !stream.destroyed) {
+        stream.destroy();
+      }
+    }
   }
 
   validateBackupFormat(backup) {
+    if (!backup || typeof backup !== 'object' || Array.isArray(backup)) {
+      throw new ReadError('Invalid backup file format: expected a JSON object');
+    }
+
     if (!backup.data || !backup.version) {
-      throw new Error('Invalid backup file format: missing data or version fields');
+      throw new ReadError('Invalid backup file format: missing data or version fields');
     }
-    
-    if (!/^\d+\.\d+\.\d+/.test(backup.version)) {
-      throw new Error(`Invalid version format: ${backup.version}`);
+
+    if (typeof backup.version !== 'string' || !versionPattern.test(backup.version)) {
+      throw new ReadError(`Invalid version format: ${backup.version}`);
     }
-    
+
     if (!backup.timestamp || isNaN(Date.parse(backup.timestamp))) {
-      throw new Error(`Invalid timestamp format: ${backup.timestamp}`);
+      throw new ReadError(`Invalid timestamp format: ${backup.timestamp}`);
     }
-    
+
     if (typeof backup.data !== 'object' || Array.isArray(backup.data)) {
-      throw new Error('Backup data must be an object');
+      throw new ReadError('Backup data must be an object');
     }
-    
+
     if (backup.entries !== undefined && typeof backup.entries !== 'number') {
-      throw new Error(`Invalid entries count: ${backup.entries}`);
+      throw new ReadError(`Invalid entries count: ${backup.entries}`);
     }
-    
+
     const expectedEntries = Object.keys(backup.data).length;
     if (backup.entries !== undefined && backup.entries !== expectedEntries) {
-      throw new Error(`Entries mismatch: expected ${backup.entries}, found ${expectedEntries}`);
+      throw new ReadError(`Entries mismatch: expected ${backup.entries}, found ${expectedEntries}`);
     }
-    
-    for (const [key, value] of Object.entries(backup.data)) {
-      if (typeof key !== 'string' || !key) {
-        throw new Error(`Invalid key in backup: ${key}`);
+
+    for (const key of Object.keys(backup.data)) {
+      try {
+        validateKey(key);
+      } catch (error) {
+        throw new ReadError(`Invalid key in backup: ${error.message}`, { cause: error });
       }
-      if (value === undefined) {
-        throw new Error(`Invalid value for key "${key}" in backup`);
+      if (backup.data[key] === undefined) {
+        throw new ReadError(`Invalid value for key "${key}" in backup`);
       }
     }
   }
@@ -243,42 +482,116 @@ class BackupManager {
    * @returns {Promise<Array>} List of backup metadata
    */
   async listBackups(backupDir) {
-    try {
-      const resolvedDir = path.resolve(backupDir);
-      const files = await fs.readdir(resolvedDir);
-      const backups = [];
+    if (typeof backupDir !== 'string' || !backupDir.trim()) {
+      throw new ReadError('Backup directory must be a non-empty string');
+    }
 
-      for (const file of files) {
-        if (file.endsWith('.json')) {
-          const filePath = path.join(resolvedDir, file);
-          try {
-            const content = await fs.readFile(filePath, 'utf8');
-            const backup = JSON.parse(content);
-            
-            if (backup.version && backup.timestamp) {
-              const stats = await fs.stat(filePath);
-              backups.push({
-                file: file,
-                path: filePath,
-                version: backup.version,
-                timestamp: backup.timestamp,
-                entries: backup.entries,
-                size: stats.size
-              });
-            }
-          } catch (error) {
-            defaultLogger.warn(`Invalid backup file: ${file}`);
-            continue;
-          }
-        }
+    const resolvedDir = path.resolve(backupDir);
+
+    let files;
+    try {
+      files = await fs.readdir(resolvedDir);
+    } catch (error) {
+      throw new ReadError(`List backups failed: ${this.redact(error.message)}`, { cause: error });
+    }
+
+    const backups = [];
+
+    for (const file of files) {
+      if (!file.endsWith('.json')) {
+        continue;
       }
 
-      return backups.sort((a, b) => 
-        new Date(b.timestamp) - new Date(a.timestamp)
-      );
-    } catch (error) {
-      throw new ReadError(`List backups failed: ${error.message}`);
+      const filePath = path.join(resolvedDir, file);
+
+      try {
+        const stats = await fs.stat(filePath);
+        if (!stats.isFile()) {
+          continue;
+        }
+
+        // Only the header is needed, so a multi-gigabyte backup in the same
+        // directory does not have to be loaded to describe it.
+        const info = await this.readBackupHeader(filePath, stats.size);
+        if (!info) {
+          defaultLogger.warn(`Invalid backup file: ${file}`);
+          continue;
+        }
+
+        backups.push({
+          file: file,
+          path: filePath,
+          version: info.version,
+          timestamp: info.timestamp,
+          entries: info.entries,
+          size: stats.size
+        });
+      } catch (error) {
+        defaultLogger.warn(`Invalid backup file: ${file}`);
+        continue;
+      }
     }
+
+    return backups.sort((a, b) => {
+      const aTime = Date.parse(a.timestamp);
+      const bTime = Date.parse(b.timestamp);
+      if (isNaN(aTime) && isNaN(bTime)) return 0;
+      if (isNaN(aTime)) return 1;
+      if (isNaN(bTime)) return -1;
+      return bTime - aTime;
+    });
+  }
+
+  /**
+   * Read just enough of a backup file to describe it.
+   * @private
+   */
+  async readBackupHeader(filePath, size) {
+    if (size === 0) {
+      return null;
+    }
+
+    const handle = await fs.open(filePath, 'r');
+    let head;
+    try {
+      const length = Math.min(size, headerReadBytes);
+      const buffer = Buffer.alloc(length);
+      await handle.read(buffer, 0, length, 0);
+      head = buffer.toString('utf8');
+    } finally {
+      await handle.close();
+    }
+
+    if (size <= headerReadBytes) {
+      let parsed;
+      try {
+        parsed = JSON.parse(head);
+      } catch (error) {
+        return null;
+      }
+      if (!parsed || typeof parsed !== 'object' || !parsed.version || !parsed.timestamp) {
+        return null;
+      }
+      return {
+        version: parsed.version,
+        timestamp: parsed.timestamp,
+        entries: parsed.entries
+      };
+    }
+
+    const versionMatch = head.match(/"version"\s*:\s*"([^"]*)"/);
+    const timestampMatch = head.match(/"timestamp"\s*:\s*"([^"]*)"/);
+    const entriesMatch = head.match(/"entries"\s*:\s*(\d+)/);
+
+    if (!versionMatch || !timestampMatch) {
+      return null;
+    }
+
+    return {
+      version: versionMatch[1],
+      timestamp: timestampMatch[1],
+      entries: entriesMatch ? Number(entriesMatch[1]) : undefined
+    };
   }
 }
 

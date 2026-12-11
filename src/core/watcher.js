@@ -16,10 +16,14 @@ class WatcherManager extends EventEmitter {
     this.watcherCallCounts = new Map();
     this.rateLimitWindow = options.rateLimitWindow || 1000;
     this.maxCallsPerWindow = options.maxCallsPerWindow || 1000;
-    
+    this.droppedEvents = 0;
+
     this.on('error', (errorInfo) => {
       const { defaultLogger } = require('../utils/logger');
-      defaultLogger.error('Watcher error:', errorInfo.error.message, 'for key:', errorInfo.key);
+      const message = errorInfo && errorInfo.error && errorInfo.error.message
+        ? errorInfo.error.message
+        : String(errorInfo && errorInfo.error);
+      defaultLogger.error('Watcher error:', message, 'for key:', errorInfo && errorInfo.key);
     });
   }
 
@@ -33,22 +37,22 @@ class WatcherManager extends EventEmitter {
     if (typeof callback !== 'function') {
       throw new TypeError('Callback must be a function');
     }
-    
+
     if (pattern === null || pattern === undefined) {
       throw new TypeError('Pattern cannot be null or undefined');
     }
-    
+
     if (typeof pattern !== 'string' && !(pattern instanceof RegExp)) {
       throw new TypeError('Pattern must be a string or RegExp');
     }
-    
+
     if (this.watchers.size >= this.maxWatchers) {
       throw new Error(`Maximum number of watchers (${this.maxWatchers}) reached`);
     }
-    
+
     const id = ++this.watcherId;
     const matcher = this.createMatcher(pattern);
-    
+
     this.watchers.set(id, {
       pattern: pattern,
       matcher: matcher,
@@ -64,7 +68,12 @@ class WatcherManager extends EventEmitter {
    * @returns {boolean} True if watcher was removed
    */
   unwatch(id) {
-    return this.watchers.delete(id);
+    const removed = this.watchers.delete(id);
+    // Bookkeeping for a watcher that no longer exists would grow without bound
+    // as watchers are added and removed over the life of the process.
+    this.watcherErrors.delete(id);
+    this.watcherCallCounts.delete(id);
+    return removed;
   }
 
   /**
@@ -76,35 +85,57 @@ class WatcherManager extends EventEmitter {
     this.watcherCallCounts.clear();
   }
 
+  /**
+   * Emit a global event without letting a listener's exception escape into the
+   * database operation that triggered it.
+   * @private
+   */
+  safeEmit(event, payload) {
+    try {
+      this.emit(event, payload);
+    } catch (error) {
+      const { defaultLogger } = require('../utils/logger');
+      defaultLogger.error(`Event listener for "${event}" threw:`, error && error.message);
+    }
+  }
+
   notify(event, key, value, oldValue = undefined) {
     const now = Date.now();
-    
+
     for (const [id, watcher] of this.watchers) {
-      if (watcher.matcher(key)) {
+      let matched = false;
+      try {
+        matched = watcher.matcher(key);
+      } catch (error) {
+        matched = false;
+      }
+
+      if (matched) {
         const errorCount = this.watcherErrors.get(id) || 0;
         if (errorCount >= this.maxErrorsBeforeDisable) {
           continue;
         }
-        
+
         if (!this.watcherCallCounts.has(id)) {
-          this.watcherCallCounts.set(id, { 
+          this.watcherCallCounts.set(id, {
             calls: [],
-            windowStart: now 
+            windowStart: now
           });
         }
-        
+
         const callInfo = this.watcherCallCounts.get(id);
-        
+
         callInfo.calls = callInfo.calls.filter(
           timestamp => now - timestamp < this.rateLimitWindow
         );
-        
+
         if (callInfo.calls.length >= this.maxCallsPerWindow) {
+          this.droppedEvents++;
           continue;
         }
-        
+
         callInfo.calls.push(now);
-        
+
         try {
           watcher.callback({
             event: event,
@@ -116,15 +147,15 @@ class WatcherManager extends EventEmitter {
         } catch (error) {
           const newErrorCount = errorCount + 1;
           this.watcherErrors.set(id, newErrorCount);
-          
-          this.emit('error', {
+
+          this.safeEmit('error', {
             watcherId: id,
             error: error,
             key: key,
             errorCount: newErrorCount,
             disabled: newErrorCount >= this.maxErrorsBeforeDisable
           });
-          
+
           if (newErrorCount >= this.maxErrorsBeforeDisable) {
             const { defaultLogger } = require('../utils/logger');
             defaultLogger.warn(`Watcher ${id} disabled after ${newErrorCount} errors`);
@@ -133,7 +164,7 @@ class WatcherManager extends EventEmitter {
       }
     }
 
-    this.emit(event, { key, value, oldValue });
+    this.safeEmit(event, { key, value, oldValue });
   }
 
   /**
@@ -144,7 +175,12 @@ class WatcherManager extends EventEmitter {
    */
   createMatcher(pattern) {
     if (pattern instanceof RegExp) {
-      return (key) => pattern.test(key);
+      // A global or sticky pattern keeps lastIndex between calls and would
+      // silently skip every other key.
+      const regex = (pattern.global || pattern.sticky)
+        ? new RegExp(pattern.source, pattern.flags.replace(/[gy]/g, ''))
+        : pattern;
+      return (key) => regex.test(key);
     }
 
     if (typeof pattern === 'string') {

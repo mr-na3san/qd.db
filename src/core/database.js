@@ -2,25 +2,44 @@ const Database = require('better-sqlite3');
 const fs = require('fs').promises;
 const path = require('path');
 const writeFileAtomic = require('write-file-atomic');
-const { ReadError, WriteError } = require('../utils/errors');
+const { ReadError, WriteError, TimeoutError } = require('../utils/errors');
+const { redactPaths } = require('../utils/helpers');
 const Serializer = require('../utils/serializer');
 
 const allowedExtensions = Object.freeze(new Set(['.json', '.db', '.sqlite']));
 const maxFileSizeMb = 1024;
 const streamChunkSize = 100;
+const streamPageSize = 50;
+
+/**
+ * Serializes asynchronous sections of work so two writers never interleave a
+ * read-modify-write on the same file.
+ */
+class Mutex {
+  constructor() {
+    this.tail = Promise.resolve();
+  }
+
+  run(task) {
+    const result = this.tail.then(task, task);
+    this.tail = result.then(() => {}, () => {});
+    return result;
+  }
+}
 
 class DatabaseConnection {
   constructor(filePath = 'quantum.sqlite', options = {}) {
     this.filePath = path.resolve(filePath);
     this.db = null;
     this.isConnected = false;
-    this.isJSON = this.filePath.endsWith('.json');
+    this.isJSON = path.extname(this.filePath).toLowerCase() === '.json';
+    this.onError = typeof options.onError === 'function' ? options.onError : null;
+    this.jsonMutex = new Mutex();
     this.options = {
       keepConnectionOpen: options.keepConnectionOpen ?? true,
       timeout: options.timeout ?? 5000,
       walMode: options.walMode ?? true,
-      maxFileSizeMb: options.maxFileSizeMb ?? maxFileSizeMb,
-      ...options
+      maxFileSizeMb: options.maxFileSizeMb ?? maxFileSizeMb
     };
 
     const ext = path.extname(this.filePath).toLowerCase();
@@ -29,9 +48,17 @@ class DatabaseConnection {
     }
   }
 
+  /**
+   * Shorten a message so error text never carries the working directory.
+   * @private
+   */
+  redact(message) {
+    return redactPaths(message, [this.filePath, path.dirname(this.filePath)]);
+  }
+
   async connect() {
     if (this.isConnected) return;
-    
+
     try {
       await this.initialize();
       if (!this.isJSON) {
@@ -42,13 +69,13 @@ class DatabaseConnection {
         this.db.pragma('synchronous = NORMAL');
         this.db.pragma('cache_size = -64000');
         this.db.pragma('temp_store = MEMORY');
-        
+
         try {
           const stmt = this.db.prepare('CREATE INDEX IF NOT EXISTS idx_key ON data(key)');
           stmt.run();
         } catch (error) {
           const { defaultLogger } = require('../utils/logger');
-          defaultLogger.warn(`Index creation failed (non-fatal): ${error.message}`);
+          defaultLogger.warn(`Index creation failed (non-fatal): ${this.redact(error.message)}`);
         }
       }
       this.isConnected = true;
@@ -56,10 +83,12 @@ class DatabaseConnection {
       if (this.db) {
         try {
           this.db.close();
-        } catch (e) {}
+        } catch (closeError) {
+          // The connection never became usable; nothing to recover here.
+        }
         this.db = null;
       }
-      throw new WriteError(`Connection failed: ${error.message}`);
+      throw new WriteError(`Connection failed: ${this.redact(error.message)}`, { cause: error });
     }
   }
 
@@ -69,6 +98,13 @@ class DatabaseConnection {
    */
   close() {
     if (this.db && !this.options.keepConnectionOpen) {
+      try {
+        if (this.options.walMode) {
+          this.db.pragma('wal_checkpoint(TRUNCATE)');
+        }
+      } catch (error) {
+        // A checkpoint is best effort; the close below still has to happen.
+      }
       this.db.close();
       this.db = null;
       this.isConnected = false;
@@ -81,7 +117,7 @@ class DatabaseConnection {
     } catch {
       try {
         if (this.isJSON) {
-          await writeFileAtomic(this.filePath, '{}');
+          await writeFileAtomic(this.filePath, '{}', { mode: 0o600 });
           await this.setFilePermissionsSafe(this.filePath);
         } else {
           const db = new Database(this.filePath);
@@ -93,7 +129,7 @@ class DatabaseConnection {
           await this.setFilePermissionsSafe(this.filePath);
         }
       } catch (err) {
-        throw new WriteError(`Initialization failed: ${err.message}`);
+        throw new WriteError(`Initialization failed: ${this.redact(err.message)}`, { cause: err });
       }
     }
   }
@@ -102,86 +138,90 @@ class DatabaseConnection {
     if (process.platform === 'win32') {
       return;
     }
-    
+
     try {
       await fs.chmod(filePath, 0o600);
     } catch (error) {
       const { defaultLogger } = require('../utils/logger');
-      defaultLogger.warn(`Could not set file permissions (non-fatal): ${error.message}`);
+      defaultLogger.warn(`Could not set file permissions (non-fatal): ${this.redact(error.message)}`);
     }
   }
 
   async executeOperation(operation) {
-    let shouldClose = false;
-    let operationError = null;
-    let timeoutId = null;
-    let isTimedOut = false;
-    
+    await this.connect();
+
+    const timeoutMs = this.options.timeout;
+    let timer = null;
+    let timedOut = false;
+
     try {
-      shouldClose = !this.isConnected;
-      await this.connect();
-      
-      if (this.options.timeout && this.options.timeout > 0) {
-        const abortController = new AbortController();
-        
+      if (typeof timeoutMs === 'number' && timeoutMs > 0) {
         const timeoutPromise = new Promise((_, reject) => {
-          timeoutId = setTimeout(() => {
-            isTimedOut = true;
-            abortController.abort();
-            reject(new Error('Operation timeout'));
-          }, this.options.timeout);
+          timer = setTimeout(() => {
+            timedOut = true;
+            reject(new TimeoutError(`Operation timed out after ${timeoutMs}ms`));
+          }, timeoutMs);
         });
-        
-        const result = await Promise.race([
-          operation(abortController.signal), 
-          timeoutPromise
-        ]);
-        
-        if (timeoutId) clearTimeout(timeoutId);
-        return result;
+
+        return await Promise.race([operation(), timeoutPromise]);
       }
-      
-      return await operation(null);
+
+      return await operation();
     } catch (error) {
-      if (timeoutId) clearTimeout(timeoutId);
-      operationError = error;
-      
-      if (this.db && this.isConnected && !this.options.keepConnectionOpen) {
-        try {
-          this.db.close();
-          this.db = null;
-          this.isConnected = false;
-        } catch (closeError) {
-          const { defaultLogger } = require('../utils/logger');
-          defaultLogger.error('Error closing connection after operation failure:', closeError);
-        }
+      if (this.onError) {
+        this.onError(error);
       }
       throw error;
     } finally {
-      if (shouldClose && !operationError && !isTimedOut) {
+      if (timer) {
+        clearTimeout(timer);
+      }
+      // Never close the connection while a timed-out operation may still be
+      // running against it.
+      if (!timedOut && !this.options.keepConnectionOpen) {
         this.close();
       }
     }
   }
 
+  /**
+   * Read the JSON file into a prototype-less map. Using a null-prototype object
+   * means a key such as "constructor" cannot resolve to an inherited property.
+   * @private
+   */
   async readJSONFile() {
+    let content;
+
     try {
       const stats = await fs.stat(this.filePath);
       const maxBytes = this.options.maxFileSizeMb * 1024 * 1024;
-      
+
       if (stats.size > maxBytes) {
         throw new ReadError(`File size (${(stats.size / 1024 / 1024).toFixed(2)}MB) exceeds maximum allowed (${this.options.maxFileSizeMb}MB). Use streaming instead.`);
       }
-      
-      const content = await fs.readFile(this.filePath, 'utf8');
-      return JSON.parse(content);
+
+      content = await fs.readFile(this.filePath, 'utf8');
     } catch (error) {
       if (error instanceof ReadError) throw error;
-      if (error instanceof SyntaxError) {
-        throw new ReadError(`Invalid JSON format in ${this.filePath}: ${error.message}`);
-      }
-      throw error;
+      throw new ReadError(`Could not read the database file: ${this.redact(error.message)}`, { cause: error });
     }
+
+    let parsed;
+    try {
+      parsed = JSON.parse(content);
+    } catch (error) {
+      throw new ReadError(`Invalid JSON format in database file: ${error.message}`, { cause: error });
+    }
+
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new ReadError('Database file must contain a JSON object of key/value pairs');
+    }
+
+    const data = Object.create(null);
+    for (const key of Object.keys(parsed)) {
+      data[key] = parsed[key];
+    }
+    return data;
   }
 
   /**
@@ -202,15 +242,21 @@ class DatabaseConnection {
       return await this.executeOperation(async () => {
         if (this.isJSON) {
           const data = await this.readJSONFile();
-          return data[key];
+          return Object.prototype.hasOwnProperty.call(data, key) ? data[key] : undefined;
         }
 
         const stmt = this.db.prepare('SELECT value FROM data WHERE key = ?');
         const row = stmt.get(key);
-        return row ? Serializer.deserialize(row.value) : undefined;
+        if (!row) return undefined;
+        try {
+          return Serializer.deserialize(row.value);
+        } catch (error) {
+          throw new ReadError(`Stored value for key "${key}" could not be read: ${error.message}`, { cause: error });
+        }
       });
     } catch (error) {
-      throw new ReadError(error.message);
+      if (error instanceof ReadError) throw error;
+      throw new ReadError(this.redact(error.message), { cause: error });
     }
   }
 
@@ -220,20 +266,27 @@ class DatabaseConnection {
    * @param {any} value Value to store
    */
   async setValue(key, value) {
+    // The JSON backend stores plain JSON, exactly as it always has; only the
+    // SQLite backend needs the type-preserving encoding.
+    const serialized = this.isJSON ? null : Serializer.serialize(value);
+
     try {
       await this.executeOperation(async () => {
         if (this.isJSON) {
-          const data = await this.readJSONFile();
-          data[key] = value;
-          await this.writeJSONFile(data);
+          await this.jsonMutex.run(async () => {
+            const data = await this.readJSONFile();
+            data[key] = value;
+            await this.writeJSONFile(data);
+          });
           return;
         }
 
         const stmt = this.db.prepare('INSERT OR REPLACE INTO data (key, value) VALUES (?, ?)');
-        stmt.run(key, Serializer.serialize(value));
+        stmt.run(key, serialized);
       });
     } catch (error) {
-      throw new WriteError(error.message);
+      if (error instanceof WriteError) throw error;
+      throw new WriteError(this.redact(error.message), { cause: error });
     }
   }
 
@@ -245,9 +298,11 @@ class DatabaseConnection {
     try {
       await this.executeOperation(async () => {
         if (this.isJSON) {
-          const data = await this.readJSONFile();
-          delete data[key];
-          await this.writeJSONFile(data);
+          await this.jsonMutex.run(async () => {
+            const data = await this.readJSONFile();
+            delete data[key];
+            await this.writeJSONFile(data);
+          });
           return;
         }
 
@@ -255,7 +310,8 @@ class DatabaseConnection {
         stmt.run(key);
       });
     } catch (error) {
-      throw new WriteError(error.message);
+      if (error instanceof WriteError) throw error;
+      throw new WriteError(this.redact(error.message), { cause: error });
     }
   }
 
@@ -271,38 +327,63 @@ class DatabaseConnection {
         }
 
         const rows = this.db.prepare('SELECT key, value FROM data').all();
-        const data = {};
+        const data = Object.create(null);
         rows.forEach(row => {
-          data[row.key] = Serializer.deserialize(row.value);
+          try {
+            data[row.key] = Serializer.deserialize(row.value);
+          } catch (error) {
+            throw new ReadError(`Stored value for key "${row.key}" could not be read: ${error.message}`, { cause: error });
+          }
         });
         return data;
       });
     } catch (error) {
-      throw new ReadError(error.message);
+      if (error instanceof ReadError) throw error;
+      throw new ReadError(this.redact(error.message), { cause: error });
     }
   }
 
   async writeData(data) {
+    let entries = null;
+
+    if (!this.isJSON) {
+      entries = [];
+      for (const key of Object.keys(data)) {
+        entries.push([key, Serializer.serialize(data[key])]);
+      }
+    }
+
     try {
       await this.executeOperation(async () => {
         if (this.isJSON) {
-          await this.writeJSONFile(data);
+          await this.jsonMutex.run(async () => {
+            await this.writeJSONFile(data);
+          });
           return;
         }
 
         const transaction = this.db.transaction(() => {
           this.db.exec('DELETE FROM data');
-          this.db.exec('VACUUM');
-          
+
           const insertStmt = this.db.prepare('INSERT INTO data (key, value) VALUES (?, ?)');
-          for (const [key, value] of Object.entries(data)) {
-            insertStmt.run(key, Serializer.serialize(value));
+          for (const [key, value] of entries) {
+            insertStmt.run(key, value);
           }
         });
         transaction();
+
+        // VACUUM cannot run inside a transaction, so it happens after the
+        // commit. Space reclamation is best effort.
+        try {
+          this.db.exec('VACUUM');
+        } catch (error) {
+          const { defaultLogger } = require('../utils/logger');
+          defaultLogger.warn(`VACUUM after write failed (non-fatal): ${this.redact(error.message)}`);
+        }
       });
     } catch (error) {
-      throw new WriteError(error.message);
+      if (error instanceof WriteError) throw error;
+      throw new WriteError(this.redact(error.message), { cause: error });
     }
   }
 
@@ -311,27 +392,42 @@ class DatabaseConnection {
    * @param {Array<{key: string, value: any}>} entries Entries to set
    */
   async batchSet(entries) {
+    let prepared = null;
+
+    if (!this.isJSON) {
+      try {
+        prepared = entries.map(entry => [entry.key, Serializer.serialize(entry.value)]);
+      } catch (error) {
+        // Encoding happens before the transaction, so a value that cannot be
+        // stored must be reported the same way the single-write path reports it.
+        throw new WriteError(error.message, { cause: error });
+      }
+    }
+
     try {
       await this.executeOperation(async () => {
         if (this.isJSON) {
-          const data = await this.readJSONFile();
-          entries.forEach(({ key, value }) => {
-            data[key] = value;
+          await this.jsonMutex.run(async () => {
+            const data = await this.readJSONFile();
+            for (const entry of entries) {
+              data[entry.key] = entry.value;
+            }
+            await this.writeJSONFile(data);
           });
-          await this.writeJSONFile(data);
           return;
         }
 
         const transaction = this.db.transaction(() => {
           const stmt = this.db.prepare('INSERT OR REPLACE INTO data (key, value) VALUES (?, ?)');
-          entries.forEach(({ key, value }) => {
-            stmt.run(key, Serializer.serialize(value));
-          });
+          for (const [key, value] of prepared) {
+            stmt.run(key, value);
+          }
         });
         transaction();
       });
     } catch (error) {
-      throw new WriteError(error.message);
+      if (error instanceof WriteError) throw error;
+      throw new WriteError(this.redact(error.message), { cause: error });
     }
   }
 
@@ -343,9 +439,11 @@ class DatabaseConnection {
     try {
       await this.executeOperation(async () => {
         if (this.isJSON) {
-          const data = await this.readJSONFile();
-          keys.forEach(key => delete data[key]);
-          await this.writeJSONFile(data);
+          await this.jsonMutex.run(async () => {
+            const data = await this.readJSONFile();
+            keys.forEach(key => delete data[key]);
+            await this.writeJSONFile(data);
+          });
           return;
         }
 
@@ -356,61 +454,115 @@ class DatabaseConnection {
         transaction();
       });
     } catch (error) {
-      throw new WriteError(error.message);
+      if (error instanceof WriteError) throw error;
+      throw new WriteError(this.redact(error.message), { cause: error });
     }
   }
 
+  /**
+   * Stream every entry.
+   *
+   * SQLite rows are read in pages ordered by rowid instead of holding an open
+   * iterator: an iterator keeps the connection busy, which makes any write from
+   * inside the loop fail with "database connection is busy".
+   */
   async *streamEntries(yieldEvery = streamChunkSize) {
-    let shouldClose = false;
     try {
-      shouldClose = !this.isConnected;
       await this.connect();
-      
+
       if (this.isJSON) {
-        const fileHandle = await fs.open(this.filePath, 'r');
-        try {
-          const content = await fileHandle.readFile('utf8');
-          const data = JSON.parse(content);
-          const keys = Object.keys(data);
-          for (let i = 0; i < keys.length; i++) {
-            const key = keys[i];
-            yield { key, value: data[key] };
-            if (i % yieldEvery === 0 && i > 0) {
-              await new Promise(resolve => setImmediate(resolve));
-            }
+        const data = await this.readJSONFile();
+        const keys = Object.keys(data);
+        for (let i = 0; i < keys.length; i++) {
+          const key = keys[i];
+          yield { key, value: data[key] };
+          if (i % yieldEvery === 0 && i > 0) {
+            await new Promise(resolve => setImmediate(resolve));
           }
-        } finally {
-          await fileHandle.close();
         }
         return;
       }
 
-      const selectStmt = this.db.prepare('SELECT key, value FROM data');
-      let count = 0;
+      // A table created WITHOUT ROWID has no rowid to page over, so the scan
+      // falls back to ordering by the primary key instead of failing outright.
+      let rows;
+      let pageByKey = false;
       try {
-        for (const row of selectStmt.iterate()) {
+        const bound = this.db.prepare('SELECT IFNULL(MAX(rowid), 0) AS maxRowId FROM data').get().maxRowId;
+        rows = this.db.prepare(
+          'SELECT rowid AS rid, key, value FROM data WHERE rowid > ? AND rowid <= ? ORDER BY rowid LIMIT ?'
+        );
+        rows = { stmt: rows, bound };
+      } catch (error) {
+        pageByKey = true;
+      }
+
+      let count = 0;
+
+      if (pageByKey) {
+        const selectStmt = this.db.prepare('SELECT key, value FROM data WHERE key > ? ORDER BY key LIMIT ?');
+        let lastKey = '';
+        for (;;) {
+          let page;
           try {
-            const value = Serializer.deserialize(row.value);
+            page = selectStmt.all(lastKey, streamPageSize);
+          } catch (error) {
+            throw new ReadError(`Stream iteration failed: ${this.redact(error.message)}`, { cause: error });
+          }
+          if (page.length === 0) break;
+          for (const row of page) {
+            lastKey = row.key;
+            let value;
+            try {
+              value = Serializer.deserialize(row.value);
+            } catch (error) {
+              throw new ReadError(`Stored value for key "${row.key}" could not be read: ${error.message}`, { cause: error });
+            }
             yield { key: row.key, value };
             count++;
             if (count % yieldEvery === 0) {
               await new Promise(resolve => setImmediate(resolve));
             }
-          } catch (deserializeError) {
-            const { defaultLogger } = require('../utils/logger');
-            defaultLogger.warn(`Failed to deserialize value for key "${row.key}": ${deserializeError.message}`);
-            yield { key: row.key, value: row.value };
           }
         }
-      } catch (iterateError) {
-        const { defaultLogger } = require('../utils/logger');
-        defaultLogger.error(`Stream iteration error: ${iterateError.message}`);
-        throw new ReadError(`Stream iteration failed: ${iterateError.message}`);
+        return;
       }
-    } finally {
-      if (shouldClose) {
-        this.close();
+
+      // Pin the upper rowid bound before scanning. Updating a row replaces it
+      // with a new rowid at the end of the table, so without a bound a loop
+      // that writes while it streams would keep meeting the rows it just moved.
+      let lastRowId = -1;
+
+      for (;;) {
+        let page;
+        try {
+          page = rows.stmt.all(lastRowId, rows.bound, streamPageSize);
+        } catch (error) {
+          throw new ReadError(`Stream iteration failed: ${this.redact(error.message)}`, { cause: error });
+        }
+
+        if (page.length === 0) {
+          break;
+        }
+
+        for (const row of page) {
+          lastRowId = row.rid;
+          let value;
+          try {
+            value = Serializer.deserialize(row.value);
+          } catch (error) {
+            throw new ReadError(`Stored value for key "${row.key}" could not be read: ${error.message}`, { cause: error });
+          }
+          yield { key: row.key, value };
+          count++;
+          if (count % yieldEvery === 0) {
+            await new Promise(resolve => setImmediate(resolve));
+          }
+        }
       }
+    } catch (error) {
+      if (error instanceof ReadError) throw error;
+      throw new ReadError(this.redact(error.message), { cause: error });
     }
   }
 
@@ -419,23 +571,19 @@ class DatabaseConnection {
    */
   async destroy() {
     if (this.db) {
+      try {
+        if (!this.isJSON && this.options.walMode) {
+          this.db.pragma('wal_checkpoint(TRUNCATE)');
+        }
+      } catch (error) {
+        // Checkpoint is best effort; the close below still has to happen.
+      }
       this.db.close();
       this.db = null;
     }
     this.isConnected = false;
-    
-    if (!this.isJSON && this.options.walMode) {
-      try {
-        const walPath = this.filePath + '-wal';
-        const shmPath = this.filePath + '-shm';
-        
-        await fs.unlink(walPath).catch(() => {});
-        await fs.unlink(shmPath).catch(() => {});
-      } catch (error) {
-        const { defaultLogger } = require('../utils/logger');
-        defaultLogger.warn(`Could not cleanup WAL/SHM files: ${error.message}`);
-      }
-    }
+    // The -wal and -shm files are owned by SQLite. Deleting them here would
+    // discard committed transactions that another open connection still needs.
   }
 }
 
