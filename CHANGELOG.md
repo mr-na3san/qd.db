@@ -2,7 +2,16 @@
 
 All notable changes to this project are documented in this file.
 
-## 6.5.5 (current)
+## 6.5.6 (current)
+
+- **The Node floor is now 22.22.2, not 22.0.0.** `write-file-atomic` 8, a
+  dependency since 6.5.0, declares `^22.22.2 || ^24.15.0 || >=26.0.0`. The
+  manifest promised 22.0.0, so on 22.0.0 to 22.22.1 npm installed the dependency
+  outside its own support and warned `EBADENGINE` on every install. The manifest,
+  the badge and the version table now state the floor the dependency actually
+  needs. No library behaviour changed.
+
+## 6.5.5
 
 - **The benchmark table now states how many rows each call touches**, and the row
   count it quotes follows from the rows above it, so the numbers can be checked

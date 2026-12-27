@@ -1,6 +1,6 @@
 {
   "name": "qd.db",
-  "version": "6.5.5",
+  "version": "6.5.6",
   "description": "High-performance key-value database with JSON and SQLite support, featuring intelligent caching, batch operations, transactions, backup/restore, query builder, and real-time watchers",
   "main": "src/index.js",
   "types": "types/index.d.ts",
@@ -40,7 +40,7 @@
   },
   "homepage": "https://github.com/mr-na3san/qd.db#readme",
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=22.22.2"
   },
   "dependencies": {
     "better-sqlite3": "^13.2.0",

@@ -6,7 +6,7 @@
 
 [![npm version](https://img.shields.io/npm/v/qd.db.svg)](https://www.npmjs.com/package/qd.db)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-[![Node.js Version](https://img.shields.io/badge/node-%3E%3D22.0.0-brightgreen)](https://nodejs.org/)
+[![Node.js Version](https://img.shields.io/badge/node-%3E%3D22.22.2-brightgreen)](https://nodejs.org/)
 
 A key-value store for Node.js with two backends: a JSON file for small data and
 SQLite for everything else. It adds a cache, write batching, transactions, a
@@ -16,8 +16,12 @@ query builder, watchers, and backup/restore on top of that store.
 
 | Version | Install | better-sqlite3 | write-file-atomic | Node |
 | --- | --- | --- | --- | --- |
-| 6.5.x (this release) | `npm install qd.db` | `^13.2.0` | `^8.0.0` | `>= 22` |
+| 6.5.x (this release) | `npm install qd.db` | `^13.2.0` | `^8.0.0` | `>= 22.22.2` |
 | 6.3.x (legacy) | `npm install qd.db@legacy` | `^11.9.1` | `^5.0.1` | `>= 18` |
+
+The Node floor for 6.5.x is 22.22.2, not 22.0.0, because `write-file-atomic` 8
+declares `^22.22.2 || ^24.15.0 || >=26.0.0`: on an older 22.x npm installs it
+outside its own range. Node 23 and 24 before 24.15 are outside that range too.
 
 The 6.3.x build is the previous line, published for projects that cannot move to
 Node 22 yet. It has the same core API on older dependencies, without `sql()`,
